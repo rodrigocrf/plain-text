@@ -9,7 +9,11 @@ import { RevisionService } from '@/background/revision-service';
 import { createInMemoryStorageService } from '@/background/storage-service';
 import { LGPD_CONSENT_VERSION, MAX_TEXT_LENGTH_CHARS, PROTOCOL_VERSION } from '@/shared/constants';
 import { parseContentRuntimeRequest } from '@/shared/messages';
-import { DEFAULT_EXTENSION_SETTINGS, type ExtensionSettings } from '@/shared/storage-schema';
+import {
+  DEFAULT_EXTENSION_SETTINGS,
+  parseExtensionSettings,
+  type ExtensionSettings,
+} from '@/shared/storage-schema';
 
 const RUNTIME_ID = 'ext-test-id';
 
@@ -78,6 +82,11 @@ describe('messages, message-router e revision-service', () => {
       ok: false,
       error: { code: 'TEXT_TOO_LONG', retryable: false },
     });
+  });
+
+  it('normaliza configurações legadas de provedor removido para o provedor padrão de IA (gemini)', () => {
+    const migrated = parseExtensionSettings({ activeProvider: 'legacy-non-ai-provider' });
+    expect(migrated.activeProvider).toBe('gemini');
   });
 
   it('rejeita remetentes não confiáveis e abre página de opções via OPEN_OPTIONS', async () => {
@@ -208,32 +217,36 @@ describe('messages, message-router e revision-service', () => {
     }
   });
 
-  it('aciona fallback LanguageTool somente quando habilitado E consentido explicitamente', async () => {
-    const fetchMock = vi.fn<typeof fetch>((input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url.includes('generativelanguage.googleapis.com')) {
-        return Promise.resolve(new Response('service down', { status: 503 }));
-      }
-      return Promise.resolve(
+  it('divide textos longos em blocos por parágrafo e remonta preservando separadores', async () => {
+    const fetchMock = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
         new Response(
           JSON.stringify({
-            matches: [{ offset: 0, length: 3, replacements: [{ value: 'Olá' }] }],
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        correctedText: 'Parágrafo revisado com clareza e correção gramatical. '
+                          .repeat(25)
+                          .trim(),
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
           }),
           { status: 200 }
         )
-      );
-    });
+      )
+    );
 
-    const settingsWithBothConsents: ExtensionSettings = {
+    const consentedSettings: ExtensionSettings = {
       ...DEFAULT_EXTENSION_SETTINGS,
-      enableLanguageToolFallback: true,
       consents: {
         gemini: {
-          accepted: true,
-          consentVersion: LGPD_CONSENT_VERSION,
-          acceptedAt: '2026-12-09T12:00:00.000Z',
-        },
-        languagetool: {
           accepted: true,
           consentVersion: LGPD_CONSENT_VERSION,
           acceptedAt: '2026-12-09T12:00:00.000Z',
@@ -241,37 +254,49 @@ describe('messages, message-router e revision-service', () => {
       },
     };
 
-    const { deps } = createDeps(settingsWithBothConsents, 'demo-key', fetchMock);
+    const p1 = 'Paragrafo revisado com clareza e correcao gramatical. '.repeat(25).trim();
+    const p2 = 'Paragrafo revisado com clareza e correcao gramatical. '.repeat(25).trim();
+    const longText = `${p1}\n\n${p2}`;
+
+    const { deps } = createDeps(consentedSettings, 'demo-key', fetchMock);
     const res = await routeRuntimeMessage(
       {
         type: 'REVISE_TEXT',
         protocolVersion: PROTOCOL_VERSION,
-        requestId: 'rev-fb',
-        text: 'Ola mundo.',
+        requestId: 'rev-long',
+        text: longText,
         language: 'pt-BR',
       },
       trustedContentSender(),
       deps
     );
 
-    expect(res).toEqual({
-      ok: true,
-      requestId: 'rev-fb',
-      correctedText: 'Olá mundo.',
-      correctionCount: 1,
-      providerId: 'languagetool',
-    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(res?.ok).toBe(true);
+    if (res && res.ok && 'correctedText' in res) {
+      expect(res.correctedText).toContain('\n\n');
+      expect(res.providerId).toBe('gemini');
+    }
   });
 
-  it('aceita TEST_PROVIDER_CONNECTION somente da página de opções da extensão', async () => {
+  it('aceita TEST_PROVIDER_CONNECTION somente da página de opções da extensão e retorna modelo resolvido', async () => {
     const fetchMock = vi.fn<typeof fetch>(() =>
       Promise.resolve(
-        new Response(JSON.stringify({ name: 'models/gemini-2.5-flash' }), { status: 200 })
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-3.5-flash-lite',
+                supportedGenerationMethods: ['generateContent'],
+              },
+            ],
+          }),
+          { status: 200 }
+        )
       )
     );
     const { deps } = createDeps(DEFAULT_EXTENSION_SETTINGS, 'demo-key', fetchMock);
 
-    // Tentativa vinda de aba web deve ser rejeitada
     const fromWeb = await routeRuntimeMessage(
       {
         type: 'TEST_PROVIDER_CONNECTION',
@@ -288,7 +313,6 @@ describe('messages, message-router e revision-service', () => {
       error: { code: 'INVALID_PAYLOAD', retryable: false },
     });
 
-    // Vinda da página options da própria extensão deve passar
     const fromOptions = await routeRuntimeMessage(
       {
         type: 'TEST_PROVIDER_CONNECTION',
@@ -299,6 +323,10 @@ describe('messages, message-router e revision-service', () => {
       { id: RUNTIME_ID, url: `chrome-extension://${RUNTIME_ID}/options.html` },
       deps
     );
-    expect(fromOptions).toEqual({ ok: true, requestId: 't-opt' });
+    expect(fromOptions).toEqual({
+      ok: true,
+      requestId: 't-opt',
+      modelId: 'gemini-3.5-flash-lite',
+    });
   });
 });

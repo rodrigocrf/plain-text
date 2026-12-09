@@ -19,7 +19,7 @@ Adotar **WXT** (baseado em Vite) com a seguinte configuração de endurecimento 
 1. **`srcDir: 'src'` e `imports: false`:** desabilita auto-imports mágicos para manter todas as importações 100% explícitas, auditáveis e compatíveis com `clean-code-typescript`.
 2. **Entrypoints finos em `src/entrypoints/`:** `background.ts`, `content.ts` e `options/index.html` atuam apenas como adaptadores mínimos (sem lógica de negócio), delegando imediatamente para `src/background/`, `src/content/` e `src/options/` e preservando a matriz de fronteiras de `extension-mv3-architecture`.
 3. **Manifesto gerado de forma tipada em `wxt.config.ts`:**
-   - Modo produção (`wxt build`): `content_scripts.matches` restrito a `["https://*/*"]`, `host_permissions` estritamente limitado às origens HTTPS de Gemini e LanguageTool, CSP `"script-src 'self'; object-src 'none';"` e Shadow DOM `closed`.
+   - Modo produção (`wxt build`): `content_scripts.matches` restrito a `["https://*/*"]`, `host_permissions` estritamente limitado à origem HTTPS da API do Gemini (`https://generativelanguage.googleapis.com/*`), CSP `"script-src 'self'; object-src 'none';"` e Shadow DOM `closed`.
    - Modo E2E (`wxt build --mode e2e`): adiciona `http://127.0.0.1/*` e `http://localhost/*` apenas para fixtures locais do Playwright e ativa Shadow DOM `open` via `import.meta.env.MODE === 'e2e'`.
 4. **Diretório de saída determinístico (`outDir: 'dist'`):** gera `dist/chrome-mv3/` (compatível com Chrome e Edge como extensão não empacotada) e empacotamento `.zip` via WXT/script limpo sem sourcemaps na Fase 7.
 5. **Testes unitários com Vitest** (`vitest.config.ts` integrado aos aliases do projeto) e **E2E com Playwright** carregando `dist/chrome-mv3` em Chromium real.

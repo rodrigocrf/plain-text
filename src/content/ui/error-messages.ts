@@ -14,6 +14,14 @@ const STATIC_ERROR_MESSAGES: Readonly<Record<RevisionErrorCode, UiErrorMessage>>
     text: 'Configure sua chave de API nas configurações para revisar.',
     showOptionsAction: true,
   },
+  API_KEY_INVALID: {
+    text: 'Chave da API do Gemini inválida ou sem permissão. Revise nas configurações.',
+    showOptionsAction: true,
+  },
+  MODEL_UNAVAILABLE: {
+    text: 'Nenhum modelo Gemini compatível foi encontrado para esta chave. Teste a conexão nas configurações.',
+    showOptionsAction: true,
+  },
   PROVIDER_DISABLED: {
     text: 'O provedor selecionado ainda não está ativo. Escolha outro nas configurações.',
     showOptionsAction: true,

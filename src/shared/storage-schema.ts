@@ -8,6 +8,7 @@ import {
 export const STORAGE_KEYS = {
   settings: 'plainTextSettings',
   geminiApiKey: 'plainTextGeminiApiKey',
+  geminiResolvedModel: 'plainTextGeminiResolvedModel',
   hasSeenOnboardingTooltip: 'hasSeenOnboardingTooltip',
   rateLimitTimestamps: 'plainTextRateLimitTimestamps',
 } as const;
@@ -20,7 +21,6 @@ export interface ProviderConsentRecord {
 
 export interface ExtensionSettings {
   readonly activeProvider: ProviderId;
-  readonly enableLanguageToolFallback: boolean;
   readonly language: SupportedLanguage;
   readonly disabledDomains: readonly string[];
   readonly consents: Readonly<Partial<Record<ProviderId, ProviderConsentRecord>>>;
@@ -33,14 +33,13 @@ export interface PublicConfig {
   readonly hasSeenOnboardingTooltip: boolean;
 }
 
-const VALID_PROVIDER_IDS = new Set<string>(['gemini', 'languagetool', 'chrome-builtin']);
+const VALID_PROVIDER_IDS = new Set<string>(['gemini', 'chrome-builtin']);
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const MAX_DISABLED_DOMAINS = 200;
 const MAX_API_KEY_LENGTH = 256;
 
 export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
   activeProvider: 'gemini',
-  enableLanguageToolFallback: false,
   language: SUPPORTED_LANGUAGE,
   disabledDomains: [],
   consents: {},
@@ -93,7 +92,7 @@ function parseConsentsMap(
     return {};
   }
   const parsed: Partial<Record<ProviderId, ProviderConsentRecord>> = {};
-  for (const provider of ['gemini', 'languagetool', 'chrome-builtin'] as const) {
+  for (const provider of ['gemini', 'chrome-builtin'] as const) {
     const record = parseConsentRecord(raw[provider]);
     if (record) {
       parsed[provider] = record;
@@ -130,10 +129,6 @@ export function parseExtensionSettings(raw: unknown): ExtensionSettings {
   const activeProvider = isProviderId(raw['activeProvider'])
     ? raw['activeProvider']
     : DEFAULT_EXTENSION_SETTINGS.activeProvider;
-  const enableLanguageToolFallback =
-    typeof raw['enableLanguageToolFallback'] === 'boolean'
-      ? raw['enableLanguageToolFallback']
-      : DEFAULT_EXTENSION_SETTINGS.enableLanguageToolFallback;
   const language =
     raw['language'] === SUPPORTED_LANGUAGE
       ? SUPPORTED_LANGUAGE
@@ -141,7 +136,6 @@ export function parseExtensionSettings(raw: unknown): ExtensionSettings {
 
   return {
     activeProvider,
-    enableLanguageToolFallback,
     language,
     disabledDomains: parseDisabledDomains(raw['disabledDomains']),
     consents: parseConsentsMap(raw['consents']),
@@ -157,6 +151,16 @@ export function parseApiKey(raw: unknown): string | null {
     return null;
   }
   return trimmed;
+}
+
+const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{2,79}$/i;
+
+export function parseGeminiModelId(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return MODEL_ID_PATTERN.test(trimmed) ? trimmed : null;
 }
 
 export function hasActiveConsent(settings: ExtensionSettings, providerId: ProviderId): boolean {

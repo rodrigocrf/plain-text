@@ -2,12 +2,18 @@ import type { EditableFieldElement } from '@/content/field-detector';
 import {
   collectEditableSegments,
   isFormTextControl,
+  readContentEditableText,
   type FieldSnapshot,
 } from '@/content/field-snapshot';
 import {
   applyToFormField,
   dispatchInputAndChangeEvents,
+  isManagedRichEditor,
+  normalizeComparableText,
+  replaceInManagedEditor,
   tryExecInsertText,
+  tryExecUndo,
+  waitForSelectionSync,
 } from '@/content/text-applier';
 
 interface TextNodeBackup {
@@ -84,6 +90,23 @@ function restoreWholeEditableText(root: HTMLElement, previousText: string): bool
   return true;
 }
 
+async function undoInManagedEditor(root: HTMLElement, previousFullText: string): Promise<boolean> {
+  root.focus({ preventScroll: true });
+  if (tryExecUndo(root.ownerDocument)) {
+    await waitForSelectionSync(root.ownerDocument);
+    if (
+      normalizeComparableText(readContentEditableText(root)) ===
+      normalizeComparableText(previousFullText)
+    ) {
+      return true;
+    }
+  }
+
+  const currentText = readContentEditableText(root);
+  const replaced = await replaceInManagedEditor(root, previousFullText, currentText);
+  return replaced.ok;
+}
+
 /**
  * Histórico volátil de desfazer mantido exclusivamente em RAM via WeakMap.
  * Nunca persiste texto do usuário em chrome.storage (text-field-integration).
@@ -125,7 +148,7 @@ export class UndoManager {
     this.history.delete(field);
   }
 
-  public undo(field: EditableFieldElement): boolean {
+  public async undo(field: EditableFieldElement): Promise<boolean> {
     const entry = this.history.get(field);
     if (!entry) {
       return false;
@@ -149,6 +172,10 @@ export class UndoManager {
         entry.previousFullText
       );
       return res.ok;
+    }
+
+    if (isManagedRichEditor(field)) {
+      return undoInManagedEditor(field, entry.previousFullText);
     }
 
     if (restoreTextNodeBackups(field, entry.nodeBackups)) {

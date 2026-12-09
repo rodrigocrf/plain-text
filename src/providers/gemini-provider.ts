@@ -1,4 +1,9 @@
-import type { AIProvider, RevisionInput, RevisionOutput } from '@/core/ai/ai-provider';
+import type {
+  AIProvider,
+  ConnectionCheckOutput,
+  RevisionInput,
+  RevisionOutput,
+} from '@/core/ai/ai-provider';
 import { parseStructuredCorrectionJson, validateModelOutput } from '@/core/ai/output-validator';
 import { buildProofreadMessages } from '@/core/ai/prompt-builder';
 import {
@@ -16,12 +21,30 @@ import {
 } from '@/providers/http-client';
 import { isPlainRecord } from '@/shared/storage-schema';
 
-export const GEMINI_MODEL_ID = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL_ID = 'gemini-flash-latest';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GEMINI_TEMPERATURE = 0.1;
 
+const PREFERRED_FLASH_MODELS: readonly string[] = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-flash-lite-latest',
+  'gemini-2.0-flash',
+];
+
+const EXCLUDED_MODEL_SUBSTRINGS =
+  /(?:image|tts|audio|live|vision|embedding|aqa|robotics|computer-use|veo|imagen)/i;
+
+const KEY_ERROR_REASON_PATTERN = /(?:API_KEY_INVALID|API_KEY_NOT_FOUND|PERMISSION_DENIED)/i;
+
 export interface GeminiProviderOptions {
   readonly apiKey: string;
+  readonly modelId?: string;
+  readonly onModelResolved?: (modelId: string) => Promise<void> | void;
   readonly fetchImpl?: FetchLike;
   readonly sleepImpl?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly timeoutMs?: number;
@@ -53,17 +76,71 @@ function buildGeminiPayload(systemInstruction: string, userContent: string): str
   });
 }
 
+function inspectErrorReasons(bodyText: string): {
+  readonly isKeyError: boolean;
+  readonly isQuotaError: boolean;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return { isKeyError: false, isQuotaError: false };
+  }
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed['error'])) {
+    return { isKeyError: false, isQuotaError: false };
+  }
+
+  const errObj = parsed['error'];
+  const statusStr = typeof errObj['status'] === 'string' ? errObj['status'] : '';
+  const msgStr = typeof errObj['message'] === 'string' ? errObj['message'] : '';
+  const serializedDetails = Array.isArray(errObj['details'])
+    ? JSON.stringify(errObj['details'])
+    : '';
+  const combined = `${statusStr} ${msgStr} ${serializedDetails}`;
+
+  return {
+    isKeyError: KEY_ERROR_REASON_PATTERN.test(combined) || /api key not valid/i.test(msgStr),
+    isQuotaError: /RESOURCE_EXHAUSTED|quota/i.test(combined),
+  };
+}
+
 function mapGeminiHttpError(res: HttpJsonResponse): RevisionError {
   if (res.status === 401 || res.status === 403) {
-    return createRevisionError('API_KEY_MISSING', false);
+    return createRevisionError('API_KEY_INVALID', false);
   }
   if (res.status === 429) {
     return createRevisionError('RATE_LIMITED', true, res.retryAfterMs);
+  }
+  const reasons = inspectErrorReasons(res.bodyText);
+  if (reasons.isKeyError) {
+    return createRevisionError('API_KEY_INVALID', false);
+  }
+  if (reasons.isQuotaError) {
+    return createRevisionError('RATE_LIMITED', true, res.retryAfterMs);
+  }
+  if (res.status === 404) {
+    return createRevisionError('MODEL_UNAVAILABLE', false);
   }
   if (res.status >= 500 && res.status <= 599) {
     return createRevisionError('PROVIDER_UNAVAILABLE', true);
   }
   return createRevisionError('PROVIDER_UNAVAILABLE', false);
+}
+
+function extractTextParts(parts: readonly unknown[]): string {
+  const nonThoughtTexts: string[] = [];
+  for (const part of parts) {
+    if (!isPlainRecord(part)) {
+      continue;
+    }
+    if (part['thought'] === true) {
+      continue;
+    }
+    if (typeof part['text'] === 'string') {
+      nonThoughtTexts.push(part['text']);
+    }
+  }
+  return nonThoughtTexts.join('').trim();
 }
 
 function extractCandidateText(bodyText: string): Result<string, RevisionError> {
@@ -85,16 +162,71 @@ function extractCandidateText(bodyText: string): Result<string, RevisionError> {
   if (!Array.isArray(parts) || parts.length === 0) {
     return err(createRevisionError('INVALID_MODEL_OUTPUT', false));
   }
-  const firstPart: unknown = parts[0];
-  if (!isPlainRecord(firstPart) || typeof firstPart['text'] !== 'string') {
+  const combinedText = extractTextParts(parts);
+  if (combinedText.length === 0) {
     return err(createRevisionError('INVALID_MODEL_OUTPUT', false));
   }
-  return ok(firstPart['text']);
+  return ok(combinedText);
+}
+
+function extractGeneratableGeminiId(entry: unknown): string | null {
+  if (!isPlainRecord(entry) || typeof entry['name'] !== 'string') {
+    return null;
+  }
+  const methods = entry['supportedGenerationMethods'];
+  if (!Array.isArray(methods) || !methods.includes('generateContent')) {
+    return null;
+  }
+  const cleanId = entry['name'].replace(/^models\//, '');
+  if (!cleanId.startsWith('gemini-') || EXCLUDED_MODEL_SUBSTRINGS.test(cleanId)) {
+    return null;
+  }
+  return cleanId;
+}
+
+function parseGeneratableModelIds(bodyText: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return [];
+  }
+  if (!isPlainRecord(parsed) || !Array.isArray(parsed['models'])) {
+    return [];
+  }
+
+  const ids: string[] = [];
+  for (const entry of parsed['models']) {
+    const cleanId = extractGeneratableGeminiId(entry);
+    if (cleanId) {
+      ids.push(cleanId);
+    }
+  }
+  return ids;
+}
+
+export function pickBestGeminiFlashModel(bodyText: string): string | null {
+  const available = parseGeneratableModelIds(bodyText);
+  if (available.length === 0) {
+    return null;
+  }
+
+  const availableSet = new Set(available);
+  for (const preferred of PREFERRED_FLASH_MODELS) {
+    if (availableSet.has(preferred)) {
+      return preferred;
+    }
+  }
+
+  const anyFlash = available.find((id) => /flash/i.test(id));
+  return anyFlash ?? available[0] ?? null;
 }
 
 export class GeminiProvider implements AIProvider {
   public readonly id = 'gemini' as const;
   private readonly apiKey: string;
+  private modelId: string;
+  private readonly onModelResolved: ((modelId: string) => Promise<void> | void) | undefined;
   private readonly fetchImpl: FetchLike | undefined;
   private readonly sleepImpl: ((ms: number, signal: AbortSignal) => Promise<void>) | undefined;
   private readonly timeoutMs: number | undefined;
@@ -102,6 +234,8 @@ export class GeminiProvider implements AIProvider {
 
   constructor(options: GeminiProviderOptions) {
     this.apiKey = options.apiKey;
+    this.modelId = options.modelId ?? DEFAULT_GEMINI_MODEL_ID;
+    this.onModelResolved = options.onModelResolved;
     this.fetchImpl = options.fetchImpl;
     this.sleepImpl = options.sleepImpl;
     this.timeoutMs = options.timeoutMs;
@@ -160,14 +294,14 @@ export class GeminiProvider implements AIProvider {
     });
   }
 
-  public async revise(
-    input: RevisionInput,
+  private async callGenerateContent(
+    modelId: string,
+    payload: string,
+    requestId: string,
     signal: AbortSignal
-  ): Promise<Result<RevisionOutput, RevisionError>> {
-    const prompt = buildProofreadMessages(input.text, input.language);
-    const url = `${GEMINI_API_BASE_URL}/${GEMINI_MODEL_ID}:generateContent`;
-
-    const httpResult = await fetchWithTimeoutAndRetry(
+  ): Promise<Result<HttpJsonResponse, RevisionError>> {
+    const url = `${GEMINI_API_BASE_URL}/${modelId}:generateContent`;
+    return fetchWithTimeoutAndRetry(
       url,
       {
         method: 'POST',
@@ -175,13 +309,70 @@ export class GeminiProvider implements AIProvider {
           'Content-Type': 'application/json',
           'x-goog-api-key': this.apiKey,
         },
-        body: buildGeminiPayload(prompt.system, prompt.user),
+        body: payload,
       },
-      this.buildHttpOptions(input.requestId, signal)
+      this.buildHttpOptions(requestId, signal)
+    );
+  }
+
+  private async discoverAvailableModel(
+    requestId: string,
+    signal: AbortSignal
+  ): Promise<Result<string, RevisionError>> {
+    const httpResult = await fetchWithTimeoutAndRetry(
+      GEMINI_API_BASE_URL,
+      {
+        method: 'GET',
+        headers: {
+          'x-goog-api-key': this.apiKey,
+        },
+      },
+      this.buildHttpOptions(requestId, signal, 0)
     );
 
     if (!httpResult.ok) {
       return httpResult;
+    }
+    if (httpResult.value.status < 200 || httpResult.value.status >= 300) {
+      return err(mapGeminiHttpError(httpResult.value));
+    }
+
+    const picked = pickBestGeminiFlashModel(httpResult.value.bodyText);
+    if (!picked) {
+      return err(createRevisionError('MODEL_UNAVAILABLE', false));
+    }
+
+    this.modelId = picked;
+    await this.onModelResolved?.(picked);
+    return ok(picked);
+  }
+
+  public async revise(
+    input: RevisionInput,
+    signal: AbortSignal
+  ): Promise<Result<RevisionOutput, RevisionError>> {
+    const prompt = buildProofreadMessages(input.text, input.language);
+    const payload = buildGeminiPayload(prompt.system, prompt.user);
+
+    let httpResult = await this.callGenerateContent(this.modelId, payload, input.requestId, signal);
+    if (!httpResult.ok) {
+      return httpResult;
+    }
+
+    if (httpResult.value.status === 404) {
+      const discovered = await this.discoverAvailableModel(`${input.requestId}_disc`, signal);
+      if (!discovered.ok) {
+        return discovered;
+      }
+      httpResult = await this.callGenerateContent(
+        discovered.value,
+        payload,
+        input.requestId,
+        signal
+      );
+      if (!httpResult.ok) {
+        return httpResult;
+      }
     }
 
     if (httpResult.value.status < 200 || httpResult.value.status >= 300) {
@@ -191,25 +382,16 @@ export class GeminiProvider implements AIProvider {
     return this.parseValidatedOutput(input.text, httpResult.value.bodyText, prompt.delimiter);
   }
 
-  public async testConnection(signal: AbortSignal): Promise<Result<void, RevisionError>> {
-    const url = `${GEMINI_API_BASE_URL}/${GEMINI_MODEL_ID}`;
-    const httpResult = await fetchWithTimeoutAndRetry(
-      url,
-      {
-        method: 'GET',
-        headers: {
-          'x-goog-api-key': this.apiKey,
-        },
-      },
-      this.buildHttpOptions(`test_${crypto.randomUUID().slice(0, 8)}`, signal, 0)
+  public async testConnection(
+    signal: AbortSignal
+  ): Promise<Result<ConnectionCheckOutput, RevisionError>> {
+    const discovered = await this.discoverAvailableModel(
+      `test_${crypto.randomUUID().slice(0, 8)}`,
+      signal
     );
-
-    if (!httpResult.ok) {
-      return httpResult;
+    if (!discovered.ok) {
+      return discovered;
     }
-    if (httpResult.value.status >= 200 && httpResult.value.status < 300) {
-      return ok(undefined);
-    }
-    return err(mapGeminiHttpError(httpResult.value));
+    return ok({ modelId: discovered.value });
   }
 }

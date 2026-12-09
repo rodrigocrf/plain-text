@@ -6,6 +6,7 @@ import {
   normalizeHostname,
   parseApiKey,
   parseExtensionSettings,
+  parseGeminiModelId,
   STORAGE_KEYS,
   type ExtensionSettings,
   type ProviderConsentRecord,
@@ -14,10 +15,12 @@ import {
 export interface OptionsLoadedState {
   readonly settings: ExtensionSettings;
   readonly hasGeminiKey: boolean;
+  readonly resolvedGeminiModel: string | null;
 }
 
 export type ConnectionTestResult =
-  { readonly ok: true } | { readonly ok: false; readonly errorCode: string };
+  | { readonly ok: true; readonly modelId?: string }
+  | { readonly ok: false; readonly errorCode: string };
 
 export interface OptionsStore {
   loadState(): Promise<OptionsLoadedState>;
@@ -35,13 +38,6 @@ export function withActiveProvider(
     return settings;
   }
   return { ...settings, activeProvider: providerId };
-}
-
-export function withFallbackEnabled(
-  settings: ExtensionSettings,
-  enabled: boolean
-): ExtensionSettings {
-  return { ...settings, enableLanguageToolFallback: enabled };
 }
 
 export function withGrantedConsent(
@@ -124,7 +120,8 @@ function parseConnectionResponse(raw: unknown): ConnectionTestResult {
     return { ok: false, errorCode: 'PROVIDER_UNAVAILABLE' };
   }
   if (raw['ok'] === true) {
-    return { ok: true };
+    const modelId = parseGeminiModelId(raw['modelId']);
+    return modelId ? { ok: true, modelId } : { ok: true };
   }
   const errorObj = raw['error'];
   if (isPlainRecord(errorObj) && typeof errorObj['code'] === 'string') {
@@ -133,16 +130,33 @@ function parseConnectionResponse(raw: unknown): ConnectionTestResult {
   return { ok: false, errorCode: 'PROVIDER_UNAVAILABLE' };
 }
 
+async function sendConnectionTestMessage(providerId: ProviderId): Promise<ConnectionTestResult> {
+  const request: TestProviderConnectionRequest = {
+    type: 'TEST_PROVIDER_CONNECTION',
+    protocolVersion: PROTOCOL_VERSION,
+    requestId: crypto.randomUUID(),
+    providerId,
+  };
+  try {
+    const raw: unknown = await chrome.runtime.sendMessage(request);
+    return parseConnectionResponse(raw);
+  } catch {
+    return { ok: false, errorCode: 'NETWORK_ERROR' };
+  }
+}
+
 export function createChromeOptionsStore(): OptionsStore {
   return {
     async loadState(): Promise<OptionsLoadedState> {
       const stored = await chrome.storage.local.get([
         STORAGE_KEYS.settings,
         STORAGE_KEYS.geminiApiKey,
+        STORAGE_KEYS.geminiResolvedModel,
       ]);
       const settings = parseExtensionSettings(stored[STORAGE_KEYS.settings]);
       const hasGeminiKey = parseApiKey(stored[STORAGE_KEYS.geminiApiKey]) !== null;
-      return { settings, hasGeminiKey };
+      const resolvedGeminiModel = parseGeminiModelId(stored[STORAGE_KEYS.geminiResolvedModel]);
+      return { settings, hasGeminiKey, resolvedGeminiModel };
     },
     async saveSettings(settings: ExtensionSettings): Promise<void> {
       const validated = parseExtensionSettings(settings);
@@ -154,25 +168,16 @@ export function createChromeOptionsStore(): OptionsStore {
         return false;
       }
       await chrome.storage.local.set({ [STORAGE_KEYS.geminiApiKey]: validated });
+      await chrome.storage.local.remove(STORAGE_KEYS.geminiResolvedModel);
       return true;
     },
     async clearGeminiApiKey(): Promise<void> {
-      await chrome.storage.local.remove(STORAGE_KEYS.geminiApiKey);
+      await chrome.storage.local.remove([
+        STORAGE_KEYS.geminiApiKey,
+        STORAGE_KEYS.geminiResolvedModel,
+      ]);
     },
-    async testProviderConnection(providerId: ProviderId): Promise<ConnectionTestResult> {
-      const request: TestProviderConnectionRequest = {
-        type: 'TEST_PROVIDER_CONNECTION',
-        protocolVersion: PROTOCOL_VERSION,
-        requestId: crypto.randomUUID(),
-        providerId,
-      };
-      try {
-        const raw: unknown = await chrome.runtime.sendMessage(request);
-        return parseConnectionResponse(raw);
-      } catch {
-        return { ok: false, errorCode: 'NETWORK_ERROR' };
-      }
-    },
+    testProviderConnection: sendConnectionTestMessage,
   };
 }
 
@@ -183,9 +188,10 @@ export function createInMemoryOptionsStore(
 ): OptionsStore {
   let settings = initialSettings;
   let hasGeminiKey = initialHasKey;
+  let resolvedGeminiModel: string | null = null;
 
   return {
-    loadState: () => Promise.resolve({ settings, hasGeminiKey }),
+    loadState: () => Promise.resolve({ settings, hasGeminiKey, resolvedGeminiModel }),
     saveSettings: (next) => {
       settings = parseExtensionSettings(next);
       return Promise.resolve();
@@ -194,18 +200,23 @@ export function createInMemoryOptionsStore(
       const valid = parseApiKey(rawKey) !== null;
       if (valid) {
         hasGeminiKey = true;
+        resolvedGeminiModel = null;
       }
       return Promise.resolve(valid);
     },
     clearGeminiApiKey: () => {
       hasGeminiKey = false;
+      resolvedGeminiModel = null;
       return Promise.resolve();
     },
-    testProviderConnection: (providerId) => {
-      if (testConnectionFn) {
-        return testConnectionFn(providerId);
+    testProviderConnection: async (providerId) => {
+      const res = testConnectionFn
+        ? await testConnectionFn(providerId)
+        : { ok: true as const, modelId: 'gemini-3.5-flash-lite' };
+      if (res.ok && res.modelId) {
+        resolvedGeminiModel = res.modelId;
       }
-      return Promise.resolve({ ok: true });
+      return res;
     },
   };
 }

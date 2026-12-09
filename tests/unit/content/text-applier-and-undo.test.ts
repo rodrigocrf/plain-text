@@ -9,7 +9,7 @@ import {
   readContentEditableText,
 } from '@/content/field-snapshot';
 import { initializeContentScript, type OnboardingStorage } from '@/content/index';
-import { applyFieldReplacement } from '@/content/text-applier';
+import { applyFieldReplacement, isManagedRichEditor } from '@/content/text-applier';
 import { UndoManager } from '@/content/undo-manager';
 
 function mockVisibleRect(el: HTMLElement): void {
@@ -51,7 +51,7 @@ describe('text-applier, undo-manager e concorrência', () => {
     Reflect.deleteProperty(document, 'execCommand');
   });
 
-  it('substitui texto em textarea preservando quebras de linha, disparando input/change e permitindo desfazer', () => {
+  it('substitui texto em textarea preservando quebras de linha, disparando input/change e permitindo desfazer', async () => {
     const textarea = document.createElement('textarea');
     textarea.value = 'Nos vai amanha\n\nTudo bem';
     document.body.appendChild(textarea);
@@ -66,18 +66,22 @@ describe('text-applier, undo-manager e concorrência', () => {
     const undoManager = new UndoManager();
     undoManager.captureBeforeApply(textarea, snapshot);
 
-    const applied = applyFieldReplacement(textarea, snapshot, 'Nós vamos amanhã.\n\nTudo bem?');
+    const applied = await applyFieldReplacement(
+      textarea,
+      snapshot,
+      'Nós vamos amanhã.\n\nTudo bem?'
+    );
     expect(applied.ok).toBe(true);
     expect(textarea.value).toBe('Nós vamos amanhã.\n\nTudo bem?');
     expect(inputSpy).toHaveBeenCalledTimes(1);
     expect(changeSpy).toHaveBeenCalledTimes(1);
     expect(textarea.selectionStart).toBe(6);
 
-    expect(undoManager.undo(textarea)).toBe(true);
+    expect(await undoManager.undo(textarea)).toBe(true);
     expect(textarea.value).toBe('Nos vai amanha\n\nTudo bem');
   });
 
-  it('substitui apenas o trecho selecionado em input e posiciona o cursor ao final da substituição', () => {
+  it('substitui apenas o trecho selecionado em input e posiciona o cursor ao final da substituição', async () => {
     const input = document.createElement('input');
     input.type = 'text';
     input.value = 'Prefixo nos vai amanha sufixo';
@@ -88,13 +92,13 @@ describe('text-applier, undo-manager e concorrência', () => {
     expect(snapshot.hasSelection).toBe(true);
     expect(snapshot.targetText).toBe('nos vai amanha');
 
-    const res = applyFieldReplacement(input, snapshot, 'nós vamos amanhã');
+    const res = await applyFieldReplacement(input, snapshot, 'nós vamos amanhã');
     expect(res.ok).toBe(true);
     expect(input.value).toBe('Prefixo nós vamos amanhã sufixo');
     expect(input.selectionStart).toBe(8 + 'nós vamos amanhã'.length);
   });
 
-  it('usa execCommand("insertText") como caminho preferencial para preservar Ctrl+Z nativo no Chromium', () => {
+  it('usa execCommand("insertText") como caminho preferencial para preservar Ctrl+Z nativo no Chromium', async () => {
     const textarea = document.createElement('textarea');
     textarea.value = 'Texto errado';
     document.body.appendChild(textarea);
@@ -113,13 +117,66 @@ describe('text-applier, undo-manager e concorrência', () => {
     });
 
     const snapshot = captureFieldSnapshot(textarea);
-    const result = applyFieldReplacement(textarea, snapshot, 'Texto corrigido.');
+    const result = await applyFieldReplacement(textarea, snapshot, 'Texto corrigido.');
     expect(result).toEqual({ ok: true, value: { usedNativeUndo: true } });
     expect(execMock).toHaveBeenCalledWith('insertText', false, 'Texto corrigido.');
     expect(textarea.value).toBe('Texto corrigido.');
   });
 
-  it('preserva marcações <b> e <a> em contenteditable rico e ignora blocos <code>', () => {
+  it('executa substituição atômica única (sem múltiplos hunks) em editor Lexical (WhatsApp Web) e permite desfazer', async () => {
+    const lexicalRoot = document.createElement('div');
+    lexicalRoot.setAttribute('contenteditable', 'true');
+    lexicalRoot.setAttribute('data-lexical-editor', 'true');
+    const p = document.createElement('p');
+    const span = document.createElement('span');
+    span.setAttribute('data-lexical-text', 'true');
+    span.textContent =
+      'Ese e um teste do correto ortograficu, o obijetivu e mostra o antis e o depos';
+    p.appendChild(span);
+    lexicalRoot.appendChild(p);
+    document.body.appendChild(lexicalRoot);
+
+    expect(isManagedRichEditor(lexicalRoot)).toBe(true);
+
+    const originalText = span.textContent;
+    const correctedText =
+      'Esse é um teste do corretor ortográfico; o objetivo é mostrar o antes e o depois.';
+    const undoStack: string[] = [];
+
+    const execMock = vi.fn((command: string, _showUi: boolean, value?: string) => {
+      if (command === 'insertText' && typeof value === 'string') {
+        undoStack.push(span.textContent);
+        span.textContent = value;
+        return true;
+      }
+      if (command === 'undo' && undoStack.length > 0) {
+        span.textContent = undoStack.pop() ?? '';
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execMock,
+    });
+
+    const snapshot = captureFieldSnapshot(lexicalRoot);
+    const undoManager = new UndoManager();
+    undoManager.captureBeforeApply(lexicalRoot, snapshot);
+
+    const applied = await applyFieldReplacement(lexicalRoot, snapshot, correctedText);
+    expect(applied).toEqual({ ok: true, value: { usedNativeUndo: true } });
+    // Exatamente 1 única chamada atômica insertText (jamais múltiplos hunks concatenados)
+    expect(execMock).toHaveBeenCalledTimes(1);
+    expect(execMock).toHaveBeenCalledWith('insertText', false, correctedText);
+    expect(readContentEditableText(lexicalRoot)).toBe(correctedText);
+
+    expect(await undoManager.undo(lexicalRoot)).toBe(true);
+    expect(readContentEditableText(lexicalRoot)).toBe(originalText);
+  });
+
+  it('preserva marcações <b> e <a> em contenteditable rico não gerenciado e ignora blocos <code>', async () => {
     const editor = document.createElement('div');
     editor.setAttribute('contenteditable', 'true');
 
@@ -139,18 +196,18 @@ describe('text-applier, undo-manager e concorrência', () => {
     const undoManager = new UndoManager();
     undoManager.captureBeforeApply(editor, snapshot);
 
-    const res = applyFieldReplacement(editor, snapshot, 'Nós negrito e fui amanhã. ');
+    const res = await applyFieldReplacement(editor, snapshot, 'Nós negrito e fui amanhã. ');
     expect(res.ok).toBe(true);
     expect(editor.querySelector('b')?.textContent).toBe('negrito');
     expect(editor.querySelector('code')?.textContent).toBe('const naoMexer = 1;');
     expect(readContentEditableText(editor)).toBe('Nós negrito e fui amanhã. ');
 
-    expect(undoManager.undo(editor)).toBe(true);
+    expect(await undoManager.undo(editor)).toBe(true);
     expect(readContentEditableText(editor)).toBe('Nos negrito e fui amanha ');
     expect(editor.querySelector('b')?.textContent).toBe('negrito');
   });
 
-  it('preserva múltiplos parágrafos <p> em contenteditable', () => {
+  it('preserva múltiplos parágrafos <p> em contenteditable não gerenciado', async () => {
     const editor = document.createElement('div');
     editor.setAttribute('contenteditable', 'true');
     const p1 = document.createElement('p');
@@ -164,7 +221,11 @@ describe('text-applier, undo-manager e concorrência', () => {
     const snapshot = captureFieldSnapshot(editor);
     expect(snapshot.targetText).toBe('Primeiro paragrafo\nSegundo paragrafo');
 
-    const res = applyFieldReplacement(editor, snapshot, 'Primeiro parágrafo.\nSegundo parágrafo.');
+    const res = await applyFieldReplacement(
+      editor,
+      snapshot,
+      'Primeiro parágrafo.\nSegundo parágrafo.'
+    );
     expect(res.ok).toBe(true);
     expect(p1.textContent).toBe('Primeiro parágrafo.');
     expect(p2.textContent).toBe('Segundo parágrafo.');
@@ -205,7 +266,6 @@ describe('text-applier, undo-manager e concorrência', () => {
       expect(deferredFetch).toHaveBeenCalledTimes(1);
     });
 
-    // Usuário continua digitando enquanto a requisição está em andamento
     textarea.value = 'Nos vai amanha e tambem depois';
     expect(hasFieldChangedSinceSnapshot(textarea, initialSnapshot)).toBe(true);
 
@@ -221,7 +281,6 @@ describe('text-applier, undo-manager e concorrência', () => {
       expect(trigger?.getAttribute('data-state')).toBe('error');
     });
 
-    // Texto digitado pelo usuário permanece intacto
     expect(textarea.value).toBe('Nos vai amanha e tambem depois');
     expect(popover?.textContent).toContain('O texto mudou durante a revisão');
 
@@ -261,7 +320,9 @@ describe('text-applier, undo-manager e concorrência', () => {
     expect(undoBtn?.hidden).toBe(false);
 
     undoBtn?.click();
-    expect(textarea.value).toBe('Nos vai amanha');
+    await vi.waitFor(() => {
+      expect(textarea.value).toBe('Nos vai amanha');
+    });
     expect(trigger?.getAttribute('data-state')).toBe('idle');
 
     cleanup();

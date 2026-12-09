@@ -112,6 +112,56 @@ body {
   border-color: var(--danger);
 }
 
+.inline-feedback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 0.92rem;
+  font-weight: 500;
+}
+
+.inline-feedback[hidden] {
+  display: none;
+}
+
+.inline-feedback[data-variant='loading'] {
+  background: #eff6ff;
+  color: #1e40af;
+  border-color: #93c5fd;
+}
+
+.inline-feedback[data-variant='loading']::before {
+  content: '';
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: pt-opt-spin 750ms linear infinite;
+}
+
+.inline-feedback[data-variant='success'] {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: var(--success-text);
+}
+
+.inline-feedback[data-variant='error'] {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+@keyframes pt-opt-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .provider-group {
   border: none;
   padding: 0;

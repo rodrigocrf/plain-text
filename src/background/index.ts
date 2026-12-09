@@ -1,3 +1,4 @@
+import { createRevisionError } from '@/core/errors/app-error';
 import { routeRuntimeMessage, type MessageRouterDeps } from '@/background/message-router';
 import { ChromeSessionRateLimitStore, SlidingWindowRateLimiter } from '@/background/rate-limiter';
 import { RevisionService } from '@/background/revision-service';
@@ -36,11 +37,20 @@ export function registerBackgroundListeners(): void {
       return false;
     }
 
-    void routeRuntimeMessage(rawMsg, sender, deps).then((response) => {
-      if (response !== null) {
-        sendResponse(response);
-      }
-    });
+    void routeRuntimeMessage(rawMsg, sender, deps)
+      .then((response) => {
+        if (response !== null) {
+          sendResponse(response);
+        }
+      })
+      .catch(() => {
+        logSafe('error', { event: 'runtime_message_listener_failed' });
+        sendResponse({
+          ok: false,
+          requestId: 'unknown',
+          error: createRevisionError('PROVIDER_UNAVAILABLE', true),
+        });
+      });
     return true;
   });
 }

@@ -9,11 +9,12 @@ import {
 import { ChromeBuiltInProvider } from '@/providers/chrome-builtin-provider';
 import { GeminiProvider } from '@/providers/gemini-provider';
 import type { FetchLike } from '@/providers/http-client';
-import { LanguageToolProvider } from '@/providers/languagetool-provider';
 import type { ProviderId } from '@/shared/constants';
 
 export interface ProviderFactoryDeps {
   readonly geminiApiKey: string | null;
+  readonly geminiModelId?: string | null;
+  readonly onGeminiModelResolved?: (modelId: string) => Promise<void> | void;
   readonly fetchImpl?: FetchLike;
   readonly sleepImpl?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly timeoutMs?: number;
@@ -46,11 +47,14 @@ export function createAIProvider(
     if (!deps.geminiApiKey) {
       return err(createRevisionError('API_KEY_MISSING', false));
     }
-    return ok(new GeminiProvider({ apiKey: deps.geminiApiKey, ...transport }));
-  }
-
-  if (providerId === 'languagetool') {
-    return ok(new LanguageToolProvider(transport));
+    return ok(
+      new GeminiProvider({
+        apiKey: deps.geminiApiKey,
+        ...(deps.geminiModelId ? { modelId: deps.geminiModelId } : {}),
+        ...(deps.onGeminiModelResolved ? { onModelResolved: deps.onGeminiModelResolved } : {}),
+        ...transport,
+      })
+    );
   }
 
   return ok(new ChromeBuiltInProvider());

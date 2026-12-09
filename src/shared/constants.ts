@@ -18,5 +18,5 @@ export const UNDO_TOAST_DURATION_MS = 8_000;
 
 export const LGPD_CONSENT_VERSION = '2026-12-09-v1';
 
-export type ProviderId = 'gemini' | 'languagetool' | 'chrome-builtin';
+export type ProviderId = 'gemini' | 'chrome-builtin';
 export type SupportedLanguage = typeof SUPPORTED_LANGUAGE;

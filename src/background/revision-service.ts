@@ -1,11 +1,10 @@
-import type { AIProvider, RevisionOutput } from '@/core/ai/ai-provider';
+import type { AIProvider, ConnectionCheckOutput, RevisionOutput } from '@/core/ai/ai-provider';
 import {
   createRevisionError,
   err,
   ok,
   type Result,
   type RevisionError,
-  type RevisionErrorCode,
 } from '@/core/errors/app-error';
 import { detectSensitiveContent } from '@/core/security/sensitive-content';
 import { reassembleChunks, splitTextIntoChunks, type TextChunk } from '@/core/text/chunker';
@@ -25,13 +24,6 @@ import {
   isHostnameDisabled,
   type ExtensionSettings,
 } from '@/shared/storage-schema';
-
-const FALLBACK_TRIGGER_CODES = new Set<RevisionErrorCode>([
-  'PROVIDER_UNAVAILABLE',
-  'RATE_LIMITED',
-  'TIMEOUT',
-  'NETWORK_ERROR',
-]);
 
 export interface ReviseTextParams {
   readonly requestId: string;
@@ -92,18 +84,6 @@ async function runChunkedRevision(
   });
 }
 
-function shouldAttemptLanguageToolFallback(
-  settings: ExtensionSettings,
-  failedError: RevisionError
-): boolean {
-  return (
-    settings.activeProvider !== 'languagetool' &&
-    settings.enableLanguageToolFallback &&
-    hasActiveConsent(settings, 'languagetool') &&
-    FALLBACK_TRIGGER_CODES.has(failedError.code)
-  );
-}
-
 export class RevisionService {
   private readonly deps: RevisionServiceDeps;
 
@@ -139,12 +119,18 @@ export class RevisionService {
       return err(createRevisionError('RATE_LIMITED', true, rateDecision.retryAfterMs));
     }
 
-    return this.executeWithOptionalFallback(settings, params);
+    const providerResult = await this.buildProvider(settings.activeProvider);
+    if (!providerResult.ok) {
+      return providerResult;
+    }
+
+    const controller = new AbortController();
+    return runChunkedRevision(providerResult.value, params, controller.signal);
   }
 
   public async testProviderConnection(
     providerId: ProviderId
-  ): Promise<Result<void, RevisionError>> {
+  ): Promise<Result<ConnectionCheckOutput, RevisionError>> {
     const providerResult = await this.buildProvider(providerId);
     if (!providerResult.ok) {
       return providerResult;
@@ -173,46 +159,22 @@ export class RevisionService {
   }
 
   private async buildProvider(providerId: ProviderId): Promise<Result<AIProvider, RevisionError>> {
-    const geminiApiKey = providerId === 'gemini' ? await this.deps.storage.getGeminiApiKey() : null;
+    const [geminiApiKey, geminiModelId] =
+      providerId === 'gemini'
+        ? await Promise.all([
+            this.deps.storage.getGeminiApiKey(),
+            this.deps.storage.getGeminiModelId(),
+          ])
+        : [null, null];
+
     return createAIProvider(providerId, {
       geminiApiKey,
+      geminiModelId,
+      onGeminiModelResolved: (modelId) => this.deps.storage.saveGeminiModelId(modelId),
       ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
       ...(this.deps.sleepImpl ? { sleepImpl: this.deps.sleepImpl } : {}),
       ...(this.deps.timeoutMs !== undefined ? { timeoutMs: this.deps.timeoutMs } : {}),
       ...(this.deps.maxRetries !== undefined ? { maxRetries: this.deps.maxRetries } : {}),
     });
-  }
-
-  private async executeWithOptionalFallback(
-    settings: ExtensionSettings,
-    params: ReviseTextParams
-  ): Promise<Result<RevisionOutput, RevisionError>> {
-    const primaryProvider = await this.buildProvider(settings.activeProvider);
-    if (!primaryProvider.ok) {
-      return primaryProvider;
-    }
-
-    const controller = new AbortController();
-    const primaryResult = await runChunkedRevision(
-      primaryProvider.value,
-      params,
-      controller.signal
-    );
-    if (primaryResult.ok || !shouldAttemptLanguageToolFallback(settings, primaryResult.error)) {
-      return primaryResult;
-    }
-
-    logSafe('warn', {
-      event: 'provider_fallback_triggered',
-      requestId: params.requestId,
-      providerId: 'languagetool',
-      errorCode: primaryResult.error.code,
-    });
-
-    const fallbackProvider = await this.buildProvider('languagetool');
-    if (!fallbackProvider.ok) {
-      return primaryResult;
-    }
-    return runChunkedRevision(fallbackProvider.value, params, controller.signal);
   }
 }

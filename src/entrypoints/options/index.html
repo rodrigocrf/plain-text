@@ -12,8 +12,8 @@
       <header class="page-header">
         <h1>Plain Text — Revisor PT-BR</h1>
         <p class="subtitle">
-          Revisão ortográfica, de pontuação e de concordância sob demanda, com foco em segurança e
-          privacidade (LGPD).
+          Revisão semântica, ortográfica, de concordância e de pontuação exclusivamente por IA sob
+          demanda, com foco em segurança e privacidade (LGPD).
         </p>
       </header>
 
@@ -23,32 +23,16 @@
         <h2 id="heading-provider">1. Provedor de IA e Idioma</h2>
 
         <fieldset class="provider-group">
-          <legend>Provedor principal de revisão</legend>
+          <legend>Provedor de revisão por IA</legend>
 
           <label class="radio-option">
             <input type="radio" name="active-provider" value="gemini" id="provider-gemini" />
             <span>
               <strong>Gemini API (Free Tier — chave própria / BYOK)</strong>
-              <small
-                >Modelo <code>gemini-2.5-flash</code> via Google AI Studio. Melhor qualidade em
-                pt-BR.</small
-              >
-            </span>
-          </label>
-
-          <label class="radio-option">
-            <input
-              type="radio"
-              name="active-provider"
-              value="languagetool"
-              id="provider-languagetool"
-            />
-            <span>
-              <strong>LanguageTool (API pública gratuita — sem chave)</strong>
-              <small
-                >Correção determinística em pt-BR (limite público: 20 req/min e 20.000
-                chars/req).</small
-              >
+              <small>
+                Modelos Flash gratuitos via Google AI Studio (seleção automática do modelo ativo).
+                Revisão semântica, ortográfica, de concordância e de pontuação em pt-BR.
+              </small>
             </span>
           </label>
 
@@ -70,14 +54,6 @@
             </span>
           </label>
         </fieldset>
-
-        <label class="checkbox-option">
-          <input type="checkbox" id="fallback-languagetool" />
-          <span>
-            Usar <strong>LanguageTool</strong> como fallback automático se o provedor principal
-            estiver indisponível (requer consentimento aceito para o LanguageTool abaixo).
-          </span>
-        </label>
 
         <div class="field-row">
           <label for="language-select">Idioma de revisão</label>
@@ -115,6 +91,14 @@
           <button type="button" class="btn" id="test-connection-btn">Testar conexão</button>
           <button type="button" class="btn btn-danger" id="remove-key-btn">Remover chave</button>
         </form>
+
+        <div
+          id="connection-test-status"
+          class="inline-feedback"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></div>
       </section>
 
       <section class="card" aria-labelledby="heading-privacy">
@@ -122,8 +106,8 @@
         <p class="muted">
           <strong>Zero telemetria:</strong> a extensão não envia texto automaticamente ao digitar,
           não grava histórico de mensagens e bloqueia campos sensíveis (senhas, cartões, OTP, CPF e
-          e-mail). O texto só é enviado após duplo clique explícito no ícone e somente para o
-          provedor que você autorizar abaixo.
+          e-mail). O texto só é enviado após duplo clique explícito no ícone e somente mediante
+          consentimento ativo abaixo.
         </p>
 
         <article class="consent-box">
@@ -139,8 +123,8 @@
             gratuita.
           </div>
           <p class="consent-links">
-            Finalidade exclusiva: revisão ortográfica, pontuação e concordância em tempo real.
-            Consulte os
+            Finalidade exclusiva: revisão semântica, ortográfica, de pontuação e de concordância em
+            tempo real. Consulte os
             <a
               href="https://ai.google.dev/gemini-api/terms"
               target="_blank"
@@ -167,35 +151,6 @@
               Aceitar consentimento (Gemini)
             </button>
             <button type="button" class="btn btn-danger" id="revoke-consent-gemini">
-              Revogar consentimento
-            </button>
-          </div>
-        </article>
-
-        <article class="consent-box">
-          <div class="consent-header">
-            <h3>LanguageTool — API Pública Gratuita</h3>
-            <span id="consent-status-languagetool" class="pill pill--pending">Pendente</span>
-          </div>
-          <p class="consent-links">
-            O texto selecionado é enviado via HTTPS para a API pública do
-            <a href="https://languagetool.org" target="_blank" rel="noopener">LanguageTool</a>
-            exclusivamente para verificação gramatical e ortográfica (limites públicos: 20 req/min e
-            20.000 caracteres/req). Consulte a
-            <a
-              href="https://languagetool.org/legal/privacy"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Política de Privacidade do LanguageTool
-            </a>
-            .
-          </p>
-          <div class="consent-actions">
-            <button type="button" class="btn btn-primary" id="accept-consent-languagetool">
-              Aceitar consentimento (LanguageTool)
-            </button>
-            <button type="button" class="btn btn-danger" id="revoke-consent-languagetool">
               Revogar consentimento
             </button>
           </div>

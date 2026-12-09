@@ -1,9 +1,6 @@
 import { defineConfig } from 'wxt';
 
-const PROD_HOST_PERMISSIONS = [
-  'https://generativelanguage.googleapis.com/*',
-  'https://api.languagetool.org/*',
-];
+const PROD_HOST_PERMISSIONS = ['https://generativelanguage.googleapis.com/*'];
 
 const E2E_CONTENT_MATCHES = ['http://127.0.0.1/*', 'http://localhost/*'];
 

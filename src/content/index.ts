@@ -129,7 +129,7 @@ async function runDefaultRevisionFlow(
   field: EditableFieldElement,
   undoManager: UndoManager,
   revisionFetcher: TextRevisionFetcher,
-  withApplyGuard: <T>(fn: () => T) => T
+  withApplyGuard: <T>(fn: () => Promise<T>) => Promise<T>
 ): Promise<RevisionOutcome | RevisionFailure> {
   const snapshot = captureFieldSnapshot(field);
   if (snapshot.targetText.trim().length === 0) {
@@ -154,7 +154,7 @@ async function runDefaultRevisionFlow(
   }
 
   undoManager.captureBeforeApply(field, snapshot);
-  const applied = withApplyGuard(() =>
+  const applied = await withApplyGuard(() =>
     applyFieldReplacement(field, snapshot, response.value.correctedText)
   );
   if (!applied.ok) {
@@ -204,9 +204,7 @@ class FieldUiController {
     this.onUndoRequested =
       options.onUndoRequested ??
       ((field) => {
-        this.runWithApplyGuard(() => {
-          this.undoManager.undo(field);
-        });
+        void this.runWithApplyGuard(() => this.undoManager.undo(field));
       });
 
     this.shadowHost = new ShadowHost({
@@ -230,10 +228,10 @@ class FieldUiController {
     this.resizeObserver = this.createResizeObserver();
   }
 
-  private runWithApplyGuard<T>(fn: () => T): T {
+  private async runWithApplyGuard<T>(fn: () => Promise<T>): Promise<T> {
     this.isApplyingChange = true;
     try {
-      return fn();
+      return await fn();
     } finally {
       this.isApplyingChange = false;
     }

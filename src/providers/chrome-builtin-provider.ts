@@ -1,4 +1,4 @@
-import type { AIProvider, RevisionOutput } from '@/core/ai/ai-provider';
+import type { AIProvider, ConnectionCheckOutput, RevisionOutput } from '@/core/ai/ai-provider';
 import { createRevisionError, err, type Result, type RevisionError } from '@/core/errors/app-error';
 
 export function isChromeProofreaderApiPresent(): boolean {
@@ -18,7 +18,7 @@ export class ChromeBuiltInProvider implements AIProvider {
     return Promise.resolve(err(createRevisionError('PROVIDER_DISABLED', false)));
   }
 
-  public testConnection(): Promise<Result<void, RevisionError>> {
+  public testConnection(): Promise<Result<ConnectionCheckOutput, RevisionError>> {
     return Promise.resolve(err(createRevisionError('PROVIDER_DISABLED', false)));
   }
 }

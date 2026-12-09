@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AIProvider } from '@/core/ai/ai-provider';
 import { ChromeBuiltInProvider } from '@/providers/chrome-builtin-provider';
-import { GeminiProvider } from '@/providers/gemini-provider';
-import { LanguageToolProvider } from '@/providers/languagetool-provider';
+import { GeminiProvider, pickBestGeminiFlashModel } from '@/providers/gemini-provider';
 
 const instantSleep = (): Promise<void> => Promise.resolve();
 
@@ -17,15 +16,28 @@ function createJsonResponse(
   });
 }
 
+function toUrlString(input: RequestInfo | URL | undefined): string {
+  if (typeof input === 'string') {
+    return input;
+  }
+  if (input instanceof URL) {
+    return input.href;
+  }
+  return input?.url ?? '';
+}
+
 describe('AIProvider implementations', () => {
-  it('GeminiProvider envia chave no cabeçalho x-goog-api-key (nunca na URL) e valida JSON estruturado', async () => {
+  it('GeminiProvider envia chave no cabeçalho x-goog-api-key, ignora partes thought e valida JSON estruturado', async () => {
     const fetchMock = vi.fn<typeof fetch>(() =>
       Promise.resolve(
         createJsonResponse({
           candidates: [
             {
               content: {
-                parts: [{ text: JSON.stringify({ correctedText: 'Nós vamos amanhã.' }) }],
+                parts: [
+                  { thought: true, text: 'Analisando ortografia...' },
+                  { text: JSON.stringify({ correctedText: 'Nós vamos amanhã.' }) },
+                ],
               },
             },
           ],
@@ -52,18 +64,66 @@ describe('AIProvider implementations', () => {
     }
 
     const [calledUrl, calledInit] = fetchMock.mock.calls[0] ?? [];
-    const urlText =
-      typeof calledUrl === 'string'
-        ? calledUrl
-        : calledUrl instanceof URL
-          ? calledUrl.href
-          : (calledUrl?.url ?? '');
-    expect(urlText).not.toContain('demo-key-for-unit-test');
+    expect(toUrlString(calledUrl)).not.toContain('demo-key-for-unit-test');
     const headers = calledInit?.headers as Record<string, string>;
     expect(headers['x-goog-api-key']).toBe('demo-key-for-unit-test');
   });
 
-  it('GeminiProvider faz retry apenas em 429/5xx, não retenta 401 e trata timeout/JSON quebrado', async () => {
+  it('GeminiProvider descobre automaticamente modelo Flash ativo quando o modelo atual retorna 404', async () => {
+    const onResolved = vi.fn();
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = toUrlString(input);
+      if (url.includes('/models/gemini-2.5-flash:generateContent')) {
+        return Promise.resolve(createJsonResponse({ error: { status: 'NOT_FOUND' } }, 404));
+      }
+      if (url.endsWith('/v1beta/models')) {
+        return Promise.resolve(
+          createJsonResponse({
+            models: [
+              {
+                name: 'models/gemini-3.5-flash-lite',
+                supportedGenerationMethods: ['generateContent'],
+              },
+              {
+                name: 'models/gemini-3.5-flash-image',
+                supportedGenerationMethods: ['generateContent'],
+              },
+            ],
+          })
+        );
+      }
+      return Promise.resolve(
+        createJsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ correctedText: 'Tudo corrigido.' }) }],
+              },
+            },
+          ],
+        })
+      );
+    });
+
+    const provider = new GeminiProvider({
+      apiKey: 'demo-key',
+      modelId: 'gemini-2.5-flash',
+      onModelResolved: onResolved,
+      fetchImpl: fetchMock,
+      sleepImpl: instantSleep,
+    });
+
+    const result = await provider.revise(
+      { text: 'Tudo corrijido', language: 'pt-BR', requestId: 'req-404' },
+      new AbortController().signal
+    );
+
+    expect(result.ok).toBe(true);
+    expect(onResolved).toHaveBeenCalledWith('gemini-3.5-flash-lite');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('GeminiProvider distingue 400 API_KEY_INVALID, retenta 429/5xx e trata timeout/JSON quebrado', async () => {
     let calls = 0;
     const retryFetch = vi.fn<typeof fetch>(() => {
       calls += 1;
@@ -95,23 +155,35 @@ describe('AIProvider implementations', () => {
     expect(okResult.ok).toBe(true);
     expect(retryFetch).toHaveBeenCalledTimes(3);
 
-    const unauthorizedFetch = vi.fn<typeof fetch>(() =>
-      Promise.resolve(createJsonResponse({ error: 'unauthorized' }, 401))
+    const invalidKeyFetch = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        createJsonResponse(
+          {
+            error: {
+              code: 400,
+              status: 'INVALID_ARGUMENT',
+              message: 'API key not valid. Please pass a valid API key.',
+              details: [{ reason: 'API_KEY_INVALID' }],
+            },
+          },
+          400
+        )
+      )
     );
-    const unauthProvider = new GeminiProvider({
+    const invalidKeyProvider = new GeminiProvider({
       apiKey: 'bad-key',
-      fetchImpl: unauthorizedFetch,
+      fetchImpl: invalidKeyFetch,
       sleepImpl: instantSleep,
     });
-    const unauthRes = await unauthProvider.revise(
-      { text: 'Oi', language: 'pt-BR', requestId: 'req-401' },
+    const invalidKeyRes = await invalidKeyProvider.revise(
+      { text: 'Oi', language: 'pt-BR', requestId: 'req-400' },
       new AbortController().signal
     );
-    expect(unauthRes).toEqual({
+    expect(invalidKeyRes).toEqual({
       ok: false,
-      error: { code: 'API_KEY_MISSING', retryable: false },
+      error: { code: 'API_KEY_INVALID', retryable: false },
     });
-    expect(unauthorizedFetch).toHaveBeenCalledTimes(1);
+    expect(invalidKeyFetch).toHaveBeenCalledTimes(1);
 
     const abortFetch = vi.fn<typeof fetch>(() =>
       Promise.reject(new DOMException('Aborted', 'AbortError'))
@@ -152,52 +224,15 @@ describe('AIProvider implementations', () => {
     });
   });
 
-  it('LanguageToolProvider aplica substituições não sobrepostas preservando quebras de linha e trata 429', async () => {
-    const fetchMock = vi.fn<typeof fetch>(() =>
-      Promise.resolve(
-        createJsonResponse({
-          matches: [
-            { offset: 0, length: 3, replacements: [{ value: 'Nós' }] },
-            { offset: 1, length: 2, replacements: [{ value: 'IGNORAR_SOBREPOSTO' }] },
-            { offset: 9, length: 6, replacements: [{ value: 'amanhã' }] },
-          ],
-        })
-      )
-    );
-
-    const provider = new LanguageToolProvider({
-      fetchImpl: fetchMock,
-      sleepImpl: instantSleep,
+  it('pickBestGeminiFlashModel ignora modelos de mídia/embedding e escolhe modelo Flash ativo', () => {
+    const payload = JSON.stringify({
+      models: [
+        { name: 'models/embedding-001', supportedGenerationMethods: ['embedContent'] },
+        { name: 'models/gemini-3.5-flash-image', supportedGenerationMethods: ['generateContent'] },
+        { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+      ],
     });
-    const result = await provider.revise(
-      { text: 'Nos vai\n\namanha.', language: 'pt-BR', requestId: 'lt-1' },
-      new AbortController().signal
-    );
-
-    expect(result).toEqual({
-      ok: true,
-      value: {
-        correctedText: 'Nós vai\n\namanhã.',
-        providerId: 'languagetool',
-        correctionCount: 2,
-      },
-    });
-
-    const rateLimitedProvider = new LanguageToolProvider({
-      fetchImpl: vi.fn<typeof fetch>(() =>
-        Promise.resolve(createJsonResponse({}, 429, { 'Retry-After': '4' }))
-      ),
-      sleepImpl: instantSleep,
-      maxRetries: 0,
-    });
-    const rateRes = await rateLimitedProvider.revise(
-      { text: 'Teste', language: 'pt-BR', requestId: 'lt-429' },
-      new AbortController().signal
-    );
-    expect(rateRes).toEqual({
-      ok: false,
-      error: { code: 'RATE_LIMITED', retryable: true, retryAfterMs: 4_000 },
-    });
+    expect(pickBestGeminiFlashModel(payload)).toBe('gemini-3.8-flash');
   });
 
   it('ChromeBuiltInProvider permanece inativo retornando PROVIDER_DISABLED', async () => {

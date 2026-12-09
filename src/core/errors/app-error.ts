@@ -12,6 +12,8 @@ export function err<E>(error: E): Result<never, E> {
 export type RevisionErrorCode =
   | 'CONSENT_REQUIRED'
   | 'API_KEY_MISSING'
+  | 'API_KEY_INVALID'
+  | 'MODEL_UNAVAILABLE'
   | 'PROVIDER_DISABLED'
   | 'SENSITIVE_FIELD_BLOCKED'
   | 'SENSITIVE_CONTENT_DETECTED'

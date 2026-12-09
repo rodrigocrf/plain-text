@@ -13,8 +13,12 @@ export interface RevisionOutput {
   readonly correctionCount: number;
 }
 
+export interface ConnectionCheckOutput {
+  readonly modelId?: string;
+}
+
 export interface AIProvider {
   readonly id: ProviderId;
   revise(input: RevisionInput, signal: AbortSignal): Promise<Result<RevisionOutput, RevisionError>>;
-  testConnection(signal: AbortSignal): Promise<Result<void, RevisionError>>;
+  testConnection(signal: AbortSignal): Promise<Result<ConnectionCheckOutput, RevisionError>>;
 }

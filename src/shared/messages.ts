@@ -82,7 +82,7 @@ export type PublicConfigResponse =
     };
 
 export type AckResponse =
-  | { readonly ok: true; readonly requestId: string }
+  | { readonly ok: true; readonly requestId: string; readonly modelId?: string }
   | { readonly ok: false; readonly requestId: string; readonly error: RevisionError };
 
 const FORBIDDEN_CONTENT_KEYS = new Set(['apiKey', 'endpointUrl', 'systemPrompt', 'token']);

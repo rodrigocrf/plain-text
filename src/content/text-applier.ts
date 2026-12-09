@@ -18,23 +18,91 @@ import {
   type FormFieldSnapshot,
 } from '@/content/field-snapshot';
 
-const RICH_INLINE_SELECTOR = 'b, strong, i, em, u, s, a, mark, span, p, div, li, blockquote';
+// Apenas marcações reais de formatação inline (nunca wrappers estruturais como <p>/<span>/<div>)
+const RICH_INLINE_SELECTOR = 'b, strong, i, em, u, s, a, mark';
+
+const MANAGED_EDITOR_SELF_SELECTOR =
+  '[data-lexical-editor="true"], [data-slate-editor="true"], .ProseMirror, .ql-editor, .public-DraftEditor-content';
+const MANAGED_EDITOR_DESCENDANT_SELECTOR =
+  '[data-lexical-text="true"], [data-contents="true"], [data-slate-node], [data-content-editable-leaf="true"]';
+
+const SELECTION_SYNC_TIMEOUT_MS = 35;
+const EDITOR_RECONCILE_DELAY_MS = 16;
 
 export interface ApplySuccess {
   readonly usedNativeUndo: boolean;
 }
 
-export function tryExecInsertText(doc: Document, text: string): boolean {
+export function isManagedRichEditor(el: HTMLElement): boolean {
+  return (
+    el.matches(MANAGED_EDITOR_SELF_SELECTOR) ||
+    el.querySelector(MANAGED_EDITOR_DESCENDANT_SELECTOR) !== null
+  );
+}
+
+export function normalizeComparableText(text: string): string {
+  return text.replace(/[\u200B\uFEFF]/g, '').replace(/\r\n/g, '\n');
+}
+
+function tryExecCommand(doc: Document, command: string, value?: string): boolean {
   const execFn: unknown = Reflect.get(doc, 'execCommand');
   if (typeof execFn !== 'function') {
     return false;
   }
   try {
-    const result: unknown = Reflect.apply(execFn, doc, ['insertText', false, text]);
+    const args: unknown[] = value !== undefined ? [command, false, value] : [command, false];
+    const result: unknown = Reflect.apply(execFn, doc, args);
     return result === true;
   } catch {
     return false;
   }
+}
+
+export function tryExecInsertText(doc: Document, text: string): boolean {
+  return tryExecCommand(doc, 'insertText', text);
+}
+
+export function tryExecUndo(doc: Document): boolean {
+  return tryExecCommand(doc, 'undo');
+}
+
+function waitNextFrameOrTimeout(win: Window | null, delayMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    if (win && typeof win.requestAnimationFrame === 'function') {
+      let settled = false;
+      const done = (): void => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      const timer = setTimeout(done, delayMs);
+      win.requestAnimationFrame(done);
+      return;
+    }
+    setTimeout(resolve, delayMs);
+  });
+}
+
+export function waitForSelectionSync(doc: Document): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      doc.removeEventListener('selectionchange', onSelectionChange);
+      queueMicrotask(resolve);
+    };
+    const onSelectionChange = (): void => {
+      finish();
+    };
+    const timer = setTimeout(finish, SELECTION_SYNC_TIMEOUT_MS);
+    doc.addEventListener('selectionchange', onSelectionChange, { once: true });
+  });
 }
 
 function setNativeFieldValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
@@ -105,7 +173,6 @@ export function applyToFormField(
   }
 
   setNativeFieldValue(el, expectedFull);
-
   dispatchInputAndChangeEvents(el, correctedText, true);
   restoreFormCaret(el, targetCaret);
 
@@ -124,6 +191,97 @@ function selectRangeInWindow(root: HTMLElement, range: Range): Selection | null 
   selection.removeAllRanges();
   selection.addRange(range);
   return selection;
+}
+
+function selectAllContentInEditable(root: HTMLElement): void {
+  root.focus({ preventScroll: true });
+  const range = root.ownerDocument.createRange();
+  range.selectNodeContents(root);
+  selectRangeInWindow(root, range);
+}
+
+function tryDispatchPasteText(el: HTMLElement, text: string): boolean {
+  const win = el.ownerDocument.defaultView;
+  const DataTransferCtor = win?.DataTransfer ?? globalThis.DataTransfer;
+  const ClipboardEventCtor = win?.ClipboardEvent ?? globalThis.ClipboardEvent;
+  if (typeof DataTransferCtor !== 'function' || typeof ClipboardEventCtor !== 'function') {
+    return false;
+  }
+
+  try {
+    const dataTransfer = new DataTransferCtor();
+    dataTransfer.setData('text/plain', text);
+    const pasteEvent = new ClipboardEventCtor('paste', {
+      clipboardData: dataTransfer,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    });
+    el.dispatchEvent(pasteEvent);
+    return pasteEvent.defaultPrevented;
+  } catch {
+    return false;
+  }
+}
+
+function matchesExpectedEditableText(el: HTMLElement, expectedText: string): boolean {
+  const actual = normalizeComparableText(readContentEditableText(el));
+  const expected = normalizeComparableText(expectedText);
+  return actual === expected;
+}
+
+async function tryManagedInsertStep(
+  el: HTMLElement,
+  text: string,
+  method: 'insertText' | 'paste',
+  selectRange?: Range
+): Promise<boolean> {
+  if (selectRange) {
+    selectRangeInWindow(el, selectRange.cloneRange());
+  } else {
+    selectAllContentInEditable(el);
+  }
+  await waitForSelectionSync(el.ownerDocument);
+
+  const triggered =
+    method === 'paste' ? tryDispatchPasteText(el, text) : tryExecInsertText(el.ownerDocument, text);
+  if (!triggered) {
+    return false;
+  }
+
+  await waitNextFrameOrTimeout(el.ownerDocument.defaultView, EDITOR_RECONCILE_DELAY_MS);
+  return true;
+}
+
+export async function replaceInManagedEditor(
+  el: HTMLElement,
+  correctedText: string,
+  previousFullText: string,
+  targetRange?: Range
+): Promise<Result<ApplySuccess, RevisionError>> {
+  const preferPasteFirst = correctedText.includes('\n');
+  const methods: readonly ('insertText' | 'paste')[] = preferPasteFirst
+    ? ['paste', 'insertText']
+    : ['insertText', 'paste'];
+
+  for (const method of methods) {
+    const triggered = await tryManagedInsertStep(el, correctedText, method, targetRange);
+    if (!triggered) {
+      continue;
+    }
+    if (targetRange) {
+      const updated = normalizeComparableText(readContentEditableText(el));
+      if (updated !== normalizeComparableText(previousFullText)) {
+        return ok({ usedNativeUndo: true });
+      }
+      continue;
+    }
+    if (matchesExpectedEditableText(el, correctedText)) {
+      return ok({ usedNativeUndo: true });
+    }
+  }
+
+  return err(createRevisionError('APPLY_FAILED', false));
 }
 
 function replaceRangeSafely(root: HTMLElement, range: Range, text: string): boolean {
@@ -224,13 +382,14 @@ function replaceWholeContentEditable(root: HTMLElement, correctedText: string): 
   return replaceRangeSafely(root, range, correctedText);
 }
 
-function applyWholeEditableStrategy(
+function applyUnmanagedEditableStrategy(
   el: HTMLElement,
   originalText: string,
   correctedText: string
 ): boolean {
-  const hasRichStructure = el.querySelector(RICH_INLINE_SELECTOR) !== null;
-  if (hasRichStructure) {
+  const hasRichInline = el.querySelector(RICH_INLINE_SELECTOR) !== null;
+  const hasMultipleBlocks = collectEditableSegments(el).some((seg) => seg.kind === 'break');
+  if (hasRichInline || hasMultipleBlocks) {
     const richRes = applyRichHunks(el, originalText, correctedText);
     if (richRes.applied) {
       return richRes.usedNativeUndo;
@@ -239,11 +398,20 @@ function applyWholeEditableStrategy(
   return replaceWholeContentEditable(el, correctedText);
 }
 
-export function applyToContentEditable(
+export async function applyToContentEditable(
   el: HTMLElement,
   snapshot: ContentEditableSnapshot,
   correctedText: string
-): Result<ApplySuccess, RevisionError> {
+): Promise<Result<ApplySuccess, RevisionError>> {
+  if (isManagedRichEditor(el)) {
+    return replaceInManagedEditor(
+      el,
+      correctedText,
+      snapshot.fullText,
+      snapshot.hasSelection && snapshot.savedRange ? snapshot.savedRange : undefined
+    );
+  }
+
   if (snapshot.hasSelection && snapshot.savedRange) {
     const usedNativeUndo = replaceRangeSafely(el, snapshot.savedRange.cloneRange(), correctedText);
     const updatedText = readContentEditableText(el);
@@ -253,7 +421,7 @@ export function applyToContentEditable(
     return ok({ usedNativeUndo });
   }
 
-  const usedNativeUndo = applyWholeEditableStrategy(el, snapshot.fullText, correctedText);
+  const usedNativeUndo = applyUnmanagedEditableStrategy(el, snapshot.fullText, correctedText);
   const updatedText = readContentEditableText(el);
   if (correctedText !== snapshot.fullText && updatedText === snapshot.fullText) {
     return err(createRevisionError('APPLY_FAILED', false));
@@ -262,11 +430,11 @@ export function applyToContentEditable(
   return ok({ usedNativeUndo });
 }
 
-export function applyFieldReplacement(
+export async function applyFieldReplacement(
   field: EditableFieldElement,
   snapshot: FieldSnapshot,
   correctedText: string
-): Result<ApplySuccess, RevisionError> {
+): Promise<Result<ApplySuccess, RevisionError>> {
   if (snapshot.kind === 'form') {
     if (!isFormTextControl(field)) {
       return err(createRevisionError('APPLY_FAILED', false));

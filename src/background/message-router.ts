@@ -77,11 +77,24 @@ async function handleExtensionPageMessage(
     return { ok: false, requestId: 'unknown', error: parsed.error };
   }
 
-  const result = await deps.revisionService.testProviderConnection(parsed.value.providerId);
-  if (!result.ok) {
-    return { ok: false, requestId: parsed.value.requestId, error: result.error };
+  try {
+    const result = await deps.revisionService.testProviderConnection(parsed.value.providerId);
+    if (!result.ok) {
+      return { ok: false, requestId: parsed.value.requestId, error: result.error };
+    }
+    return {
+      ok: true,
+      requestId: parsed.value.requestId,
+      ...(result.value.modelId ? { modelId: result.value.modelId } : {}),
+    };
+  } catch {
+    logSafe('error', { event: 'options_message_unhandled_error' });
+    return {
+      ok: false,
+      requestId: parsed.value.requestId,
+      error: createRevisionError('PROVIDER_UNAVAILABLE', true),
+    };
   }
-  return { ok: true, requestId: parsed.value.requestId };
 }
 
 async function handleGetPublicConfig(

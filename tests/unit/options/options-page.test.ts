@@ -38,16 +38,12 @@ describe('options-store e página de opções', () => {
     mountOptionsHtml();
   });
 
-  it('valida transições puras de provedor, consentimento LGPD e domínios desativados', () => {
+  it('valida transições puras de provedor de IA, consentimento LGPD e domínios desativados', () => {
     const blockedStub = withActiveProvider(DEFAULT_EXTENSION_SETTINGS, 'chrome-builtin');
     expect(blockedStub.activeProvider).toBe('gemini');
 
-    const withLt = withActiveProvider(DEFAULT_EXTENSION_SETTINGS, 'languagetool');
-    expect(withLt.activeProvider).toBe('languagetool');
-
-    const consented = withGrantedConsent(withLt, 'gemini', '2026-12-09T12:00:00.000Z');
+    const consented = withGrantedConsent(blockedStub, 'gemini', '2026-12-09T12:00:00.000Z');
     expect(hasActiveConsent(consented, 'gemini')).toBe(true);
-    expect(hasActiveConsent(consented, 'languagetool')).toBe(false);
     expect(consented.consents.gemini?.consentVersion).toBe(LGPD_CONSENT_VERSION);
 
     const revoked = withRevokedConsent(consented, 'gemini');
@@ -67,36 +63,47 @@ describe('options-store e página de opções', () => {
     expect(removed.disabledDomains).toEqual([]);
   });
 
-  it('salva e remove chave BYOK sem mantê-la no campo e testa conexão via Service Worker', async () => {
-    const testConnectionSpy = vi.fn(() => Promise.resolve({ ok: true as const }));
+  it('salva chave, exibe feedback visual inline de carregando/sucesso/erro no teste de conexão e remove chave', async () => {
+    let callCount = 0;
+    const testConnectionSpy = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve({ ok: true as const, modelId: 'gemini-3.5-flash-lite' });
+      }
+      return Promise.resolve({ ok: false as const, errorCode: 'API_KEY_INVALID' });
+    });
     const store = createInMemoryOptionsStore(DEFAULT_EXTENSION_SETTINGS, false, testConnectionSpy);
 
     await initializeOptionsPage({ doc: document, store });
 
     const keyStatus = getRequiredEl('gemini-key-status', HTMLElement);
     const keyInput = getRequiredEl('gemini-api-key', HTMLInputElement);
-    const keyForm = getRequiredEl('gemini-key-form', HTMLFormElement);
     const testBtn = getRequiredEl('test-connection-btn', HTMLButtonElement);
     const removeBtn = getRequiredEl('remove-key-btn', HTMLButtonElement);
-    const banner = getRequiredEl('global-status', HTMLElement);
+    const inlineStatus = getRequiredEl('connection-test-status', HTMLElement);
 
     expect(keyStatus.textContent).toContain('Nenhuma chave');
     expect(removeBtn.disabled).toBe(true);
 
+    // Colar chave e clicar direto em "Testar conexão" salva automaticamente e testa
     keyInput.value = 'demo-local-key-value';
-    keyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    testBtn.click();
 
     await vi.waitFor(() => {
-      expect(keyStatus.textContent).toContain('chrome.storage.local');
+      expect(inlineStatus.getAttribute('data-variant')).toBe('success');
     });
+    expect(inlineStatus.textContent).toContain('gemini-3.5-flash-lite');
+    expect(keyStatus.textContent).toContain('gemini-3.5-flash-lite');
     expect(keyInput.value).toBe('');
-    expect(removeBtn.disabled).toBe(false);
+    expect(testBtn.textContent).toBe('Testar conexão');
+    expect(testConnectionSpy).toHaveBeenCalledWith('gemini');
 
+    // Segunda chamada simulando API_KEY_INVALID mostra erro claro inline
     testBtn.click();
     await vi.waitFor(() => {
-      expect(banner.textContent).toContain('Conexão validada');
+      expect(inlineStatus.getAttribute('data-variant')).toBe('error');
     });
-    expect(testConnectionSpy).toHaveBeenCalledWith('gemini');
+    expect(inlineStatus.textContent).toContain('inválida');
 
     removeBtn.click();
     await vi.waitFor(() => {
@@ -104,17 +111,12 @@ describe('options-store e página de opções', () => {
     });
   });
 
-  it('exibe aviso do Gemini Free Tier, atribuição do LanguageTool sem nofollow, e gerencia consentimento e blocklist', async () => {
+  it('exibe aviso obrigatório do Gemini Free Tier e gerencia consentimento e blocklist', async () => {
     const store = createInMemoryOptionsStore(DEFAULT_EXTENSION_SETTINGS, false);
     await initializeOptionsPage({ doc: document, store });
 
-    // Verifica presença do aviso obrigatório de Unpaid Services e link do LanguageTool sem nofollow
     expect(document.body.textContent).toContain('Unpaid Services');
-    const ltLink = document.querySelector<HTMLAnchorElement>('a[href="https://languagetool.org"]');
-    expect(ltLink).not.toBeNull();
-    expect(ltLink?.getAttribute('rel') ?? '').not.toContain('nofollow');
 
-    // Aceita e revoga consentimento do Gemini
     const acceptGemini = getRequiredEl('accept-consent-gemini', HTMLButtonElement);
     const revokeGemini = getRequiredEl('revoke-consent-gemini', HTMLButtonElement);
     const geminiPill = getRequiredEl('consent-status-gemini', HTMLElement);
@@ -131,7 +133,6 @@ describe('options-store e página de opções', () => {
       expect(geminiPill.textContent).toBe('Pendente');
     });
 
-    // Adiciona e remove site desativado
     const domainInput = getRequiredEl('disabled-domain-input', HTMLInputElement);
     const domainForm = getRequiredEl('disabled-domain-form', HTMLFormElement);
     const domainList = getRequiredEl('disabled-domains-list', HTMLUListElement);
