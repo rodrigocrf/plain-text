@@ -39,4 +39,12 @@ describe('computeTextDiffHunks', () => {
     const hunks = computeTextDiffHunks(original, corrected);
     expect(applyHunks(original, hunks)).toBe(corrected);
   });
+
+  it('gera hunks precisos para inserção e remoção exclusiva de vírgulas e pontuação', () => {
+    const original = 'O sistema, parou ontem mas ja voltou';
+    const corrected = 'O sistema parou ontem, mas já voltou.';
+    const hunks = computeTextDiffHunks(original, corrected);
+    expect(hunks.some((h) => h.replacement === '')).toBe(true);
+    expect(applyHunks(original, hunks)).toBe(corrected);
+  });
 });

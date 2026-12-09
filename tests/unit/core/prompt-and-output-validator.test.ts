@@ -9,6 +9,8 @@ describe('prompt-builder e output-validator', () => {
     const second = buildProofreadMessages(userInput, 'pt-BR');
 
     expect(first.system).not.toContain(userInput);
+    expect(first.system).toContain('REGRAS OBRIGATÓRIAS DE VÍRGULA E PONTUAÇÃO');
+    expect(first.system).toContain('EXEMPLOS DE ENTRADA E SAÍDA ESPERADA');
     expect(first.delimiter).toMatch(/^USER_TEXT_[a-f0-9]+$/);
     expect(first.delimiter).not.toBe(second.delimiter);
     expect(first.user).toBe(`<${first.delimiter}>\n${userInput}\n</${first.delimiter}>`);
@@ -40,6 +42,24 @@ describe('prompt-builder e output-validator', () => {
     expect(validateModelOutput('Claroo que vamos', 'Claro que vamos.')).toEqual({
       ok: true,
       value: 'Claro que vamos.',
+    });
+    expect(
+      validateModelOutput(
+        'Segundo meus testes a extensão não corrige vírgula e pontuação',
+        'Segundo meus testes, a extensão não corrige vírgula e pontuação.'
+      )
+    ).toEqual({
+      ok: true,
+      value: 'Segundo meus testes, a extensão não corrige vírgula e pontuação.',
+    });
+    expect(
+      validateModelOutput(
+        'O sistema, parou ontem mas já voltou',
+        'O sistema parou ontem, mas já voltou.'
+      )
+    ).toEqual({
+      ok: true,
+      value: 'O sistema parou ontem, mas já voltou.',
     });
   });
 

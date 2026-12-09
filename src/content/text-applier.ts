@@ -62,6 +62,13 @@ export function tryExecInsertText(doc: Document, text: string): boolean {
   return tryExecCommand(doc, 'insertText', text);
 }
 
+function tryExecReplaceSelection(doc: Document, text: string): boolean {
+  if (text.length === 0) {
+    return tryExecCommand(doc, 'delete');
+  }
+  return tryExecInsertText(doc, text);
+}
+
 export function tryExecUndo(doc: Document): boolean {
   return tryExecCommand(doc, 'undo');
 }
@@ -227,7 +234,11 @@ function tryDispatchPasteText(el: HTMLElement, text: string): boolean {
 function matchesExpectedEditableText(el: HTMLElement, expectedText: string): boolean {
   const actual = normalizeComparableText(readContentEditableText(el));
   const expected = normalizeComparableText(expectedText);
-  return actual === expected;
+  if (actual === expected) {
+    return true;
+  }
+  const trimmedExpected = expected.trim();
+  return trimmedExpected.length > 0 && actual.trim() === trimmedExpected;
 }
 
 async function tryManagedInsertStep(
@@ -245,7 +256,8 @@ async function tryManagedInsertStep(
 
   const triggered =
     method === 'paste' ? tryDispatchPasteText(el, text) : tryExecInsertText(el.ownerDocument, text);
-  if (!triggered) {
+  // Em editores gerenciados (Lexical/Slate), beforeinput.preventDefault() faz execCommand retornar false mesmo após atualizar o DOM
+  if (method === 'paste' && !triggered) {
     return false;
   }
 
@@ -285,22 +297,29 @@ export async function replaceInManagedEditor(
 }
 
 function replaceRangeSafely(root: HTMLElement, range: Range, text: string): boolean {
+  const beforeRootText = readContentEditableText(root);
+  const selectedText = range.toString();
   selectRangeInWindow(root, range);
-  if (tryExecInsertText(root.ownerDocument, text)) {
+  if (
+    tryExecReplaceSelection(root.ownerDocument, text) &&
+    (selectedText === text || readContentEditableText(root) !== beforeRootText)
+  ) {
     return true;
   }
 
   range.deleteContents();
-  const textNode = root.ownerDocument.createTextNode(text);
-  range.insertNode(textNode);
+  if (text.length > 0) {
+    const textNode = root.ownerDocument.createTextNode(text);
+    range.insertNode(textNode);
 
-  const selection = root.ownerDocument.defaultView?.getSelection();
-  if (selection) {
-    const collapsed = root.ownerDocument.createRange();
-    collapsed.setStart(textNode, textNode.data.length);
-    collapsed.collapse(true);
-    selection.removeAllRanges();
-    selection.addRange(collapsed);
+    const selection = root.ownerDocument.defaultView?.getSelection();
+    if (selection) {
+      const collapsed = root.ownerDocument.createRange();
+      collapsed.setStart(textNode, textNode.data.length);
+      collapsed.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(collapsed);
+    }
   }
   dispatchInputAndChangeEvents(root, text, false);
   return false;
@@ -318,6 +337,37 @@ function locateNodePosition(
   return null;
 }
 
+function rangeContainsExcludedNode(range: Range): boolean {
+  const fragment = range.cloneContents();
+  return fragment.querySelector('code, pre, [contenteditable="false"]') !== null;
+}
+
+function replaceTextNodeSlice(
+  root: HTMLElement,
+  node: Text,
+  startOffset: number,
+  endOffset: number,
+  replacement: string
+): boolean {
+  const beforeRootText = readContentEditableText(root);
+  const currentSlice = node.data.slice(startOffset, endOffset);
+  const range = root.ownerDocument.createRange();
+  range.setStart(node, startOffset);
+  range.setEnd(node, endOffset);
+  selectRangeInWindow(root, range);
+
+  if (
+    tryExecReplaceSelection(root.ownerDocument, replacement) &&
+    (currentSlice === replacement || readContentEditableText(root) !== beforeRootText)
+  ) {
+    return true;
+  }
+
+  node.replaceData(startOffset, endOffset - startOffset, replacement);
+  dispatchInputAndChangeEvents(root, replacement, false);
+  return false;
+}
+
 function applyHunkToRichEditable(
   root: HTMLElement,
   hunk: TextDiffHunk
@@ -329,22 +379,31 @@ function applyHunkToRichEditable(
     return { applied: false, usedNativeUndo: false };
   }
 
+  if (startPos.node === endPos.node) {
+    const usedNativeUndo = replaceTextNodeSlice(
+      root,
+      startPos.node,
+      startPos.localOffset,
+      endPos.localOffset,
+      hunk.replacement
+    );
+    return { applied: true, usedNativeUndo };
+  }
+
   const range = root.ownerDocument.createRange();
   range.setStart(startPos.node, startPos.localOffset);
   range.setEnd(endPos.node, endPos.localOffset);
 
-  if (startPos.node === endPos.node) {
-    selectRangeInWindow(root, range);
-    if (tryExecInsertText(root.ownerDocument, hunk.replacement)) {
-      return { applied: true, usedNativeUndo: true };
-    }
-    startPos.node.replaceData(
+  // Nunca permitir que um Range apague nós excluídos (<code>, <pre>, contenteditable="false")
+  if (rangeContainsExcludedNode(range)) {
+    const usedNativeUndo = replaceTextNodeSlice(
+      root,
+      startPos.node,
       startPos.localOffset,
-      endPos.localOffset - startPos.localOffset,
+      startPos.node.data.length,
       hunk.replacement
     );
-    dispatchInputAndChangeEvents(root, hunk.replacement, false);
-    return { applied: true, usedNativeUndo: false };
+    return { applied: true, usedNativeUndo };
   }
 
   const usedNativeUndo = replaceRangeSafely(root, range, hunk.replacement);

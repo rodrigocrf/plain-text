@@ -236,4 +236,49 @@ describe('field-detector e UI em Shadow DOM', () => {
 
     cleanup();
   });
+
+  it('reseta o debounce de duplo clique ao trocar o foco rapidamente entre dois campos', async () => {
+    const fieldA = document.createElement('input');
+    fieldA.type = 'text';
+    fieldA.value = 'Nos vai';
+    mockVisibleRect(fieldA);
+    document.body.appendChild(fieldA);
+
+    const fieldB = document.createElement('textarea');
+    fieldB.value = 'Eles gosta';
+    mockVisibleRect(fieldB);
+    document.body.appendChild(fieldB);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const onRevision = vi.fn(() =>
+      Promise.resolve({ ok: true as const, correctionCount: 1, canUndo: true })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      onRevisionRequested: onRevision,
+    });
+
+    const shadow = getOpenShadowRoot();
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+
+    fieldA.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(onRevision).toHaveBeenCalledTimes(1);
+    });
+
+    // Troca imediata (< 300ms) para outro campo deve disparar nova revisão sem bloquear pelo debounce anterior
+    fieldB.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(onRevision).toHaveBeenCalledTimes(2);
+    });
+
+    expect(onRevision).toHaveBeenNthCalledWith(1, fieldA);
+    expect(onRevision).toHaveBeenNthCalledWith(2, fieldB);
+
+    cleanup();
+  });
 });

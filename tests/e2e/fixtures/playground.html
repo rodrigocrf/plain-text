@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Plain Text — Fixture E2E</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 760px;
+        margin: 24px auto;
+        padding: 0 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-weight: 600;
+      }
+      input,
+      textarea,
+      .editable-box {
+        width: 100%;
+        padding: 10px 36px 10px 10px;
+        border: 1px solid #94a3b8;
+        border-radius: 6px;
+        font: inherit;
+        box-sizing: border-box;
+      }
+      textarea {
+        min-height: 90px;
+      }
+      .editable-box {
+        min-height: 70px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Playground E2E — Plain Text</h1>
+
+    <label>
+      Input de texto comum
+      <input id="plain-input" type="text" value="Nos vai amanha cedo" />
+    </label>
+
+    <label>
+      Input controlado estilo React
+      <input id="react-controlled-input" type="text" value="A jente foi ontem" />
+      <span id="react-mirror">A jente foi ontem</span>
+    </label>
+
+    <label>
+      Textarea multiparágrafo
+      <textarea id="plain-textarea">
+Nos vai amanha cedo
+
+Eles gosta muito de cafe</textarea>
+    </label>
+
+    <div>
+      <p>ContentEditable rico com negrito</p>
+      <!-- prettier-ignore -->
+      <div id="rich-editable" class="editable-box" contenteditable="true">Nos <b>negrito</b> e fui amanha <code>const manter = 1;</code></div>
+    </div>
+
+    <div>
+      <p>Editor gerenciado estilo Lexical (WhatsApp Web)</p>
+      <!-- prettier-ignore -->
+      <div id="lexical-editable" class="editable-box" contenteditable="true" data-lexical-editor="true"><p><span data-lexical-text="true">Ese e um teste do correto ortograficu, o obijetivu e mostra o antis e o depos</span></p></div>
+    </div>
+
+    <hr />
+
+    <h2>Campos sensíveis e editores não suportados (sempre bloqueados)</h2>
+    <input id="pwd-input" type="password" value="segredo123" />
+    <input id="email-input" type="email" value="usuario@exemplo.com.br" />
+    <input id="cc-input" type="text" autocomplete="cc-number" value="4111 1111 1111 1111" />
+    <input id="otp-input" type="text" autocomplete="one-time-code" value="123456" />
+    <input id="cpf-input" type="text" name="cpf" value="000.000.000-00" />
+
+    <div class="kix-appview-editor">
+      <div id="gdocs-editable" class="editable-box" contenteditable="true">
+        Editor canvas Google Docs simulado
+      </div>
+    </div>
+
+    <div class="monaco-editor">
+      <textarea id="monaco-textarea">const codigo = 'nao revisar';</textarea>
+    </div>
+
+    <script>
+      // Simula campo controlado estilo React atualizando espelho apenas em evento input
+      const reactInput = document.getElementById('react-controlled-input');
+      const reactMirror = document.getElementById('react-mirror');
+      if (reactInput && reactMirror) {
+        reactInput.addEventListener('input', () => {
+          reactMirror.textContent = reactInput.value;
+        });
+      }
+
+      // Simula reconciliação Lexical (input / paste) e conta quantas mutações foram disparadas
+      const lexicalRoot = document.getElementById('lexical-editable');
+      if (lexicalRoot) {
+        let lexicalInputCount = 0;
+        const reconcileLexicalText = (text) => {
+          lexicalInputCount += 1;
+          lexicalRoot.setAttribute('data-input-count', String(lexicalInputCount));
+          const p = document.createElement('p');
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          span.textContent = text;
+          p.appendChild(span);
+          lexicalRoot.replaceChildren(p);
+        };
+        lexicalRoot.addEventListener('input', () => {
+          reconcileLexicalText(lexicalRoot.textContent ?? '');
+        });
+        lexicalRoot.addEventListener('paste', (event) => {
+          const pasted = event.clipboardData?.getData('text/plain');
+          if (typeof pasted === 'string') {
+            event.preventDefault();
+            reconcileLexicalText(pasted);
+          }
+        });
+      }
+    </script>
+  </body>
+</html>

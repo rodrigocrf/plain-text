@@ -362,6 +362,7 @@ class FieldUiController {
       this.resizeObserver?.disconnect();
       this.activeField = field;
       this.resizeObserver?.observe(field);
+      this.triggerButton.resetDebounce();
       this.triggerButton.setState('idle');
       this.popover.hide();
     }

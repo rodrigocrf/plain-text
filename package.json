@@ -21,7 +21,7 @@
     "audit:dist": "node .agents/skills/testing-and-quality-gates/scripts/check-secrets-and-sinks.mjs dist/chrome-mv3",
     "audit:deps": "npm audit --audit-level=moderate",
     "test:unit": "vitest run",
-    "test:e2e": "playwright test",
+    "test:e2e": "npm run build:e2e && playwright test",
     "ci:local": "npm run typecheck && npm run lint && npm run format:check && npm run audit:secrets && npm run test:unit && npm run build && npm run audit:manifest && npm run audit:dist && npm run audit:deps"
   },
   "devDependencies": {

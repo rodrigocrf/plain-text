@@ -97,6 +97,10 @@ export class TriggerButton {
     onDoubleClick();
   }
 
+  public resetDebounce(): void {
+    this.lastTriggeredAtMs = 0;
+  }
+
   public setState(nextState: TriggerVisualState): void {
     this.state = nextState;
     this.element.setAttribute('data-state', nextState);

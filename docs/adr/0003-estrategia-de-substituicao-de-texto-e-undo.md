@@ -1,7 +1,7 @@
 # ADR-0003: Estratégia de Substituição de Texto, Preservação de Undo e Compatibilidade com Editores
 
 - **Data:** 2026-12-09
-- **Status:** Aceito (matriz de validação em sites reais será atualizada na Fase 4/6)
+- **Status:** Aceito (validado em E2E Chromium real e WhatsApp Web na Fase 6)
 
 ## Contexto
 
@@ -34,8 +34,8 @@ A extensão precisa substituir o texto corrigido (campo completo ou seleção pa
 2. **Seleção parcial ativa dentro do campo:**
    - Restaurar o `Range` salvo no snapshot (após confirmar ausência de edição concorrente) e aplicar via `document.execCommand('insertText', false, correctedText)`. Editores como ProseMirror, Lexical, Quill e Gmail interceptam o evento `beforeinput` (`insertText`) gerado pelo Chromium e atualizam estado interno + histórico de undo de forma consistente.
 3. **Revisão de campo inteiro em `contenteditable`:**
-   - **Editores gerenciados por estado virtual (Lexical / WhatsApp Web, Draft.js / X, Slate, ProseMirror / Notion, Quill / LinkedIn):** nunca aplicar múltiplos hunks síncronos no DOM (o Lexical sincroniza `window.getSelection()` de forma assíncrona via `selectionchange`, o que faz substituições síncronas subsequentes concatenarem no cursor antigo). Em vez disso, executar **substituição atômica única assíncrona**: focar o campo → selecionar todo o conteúdo → aguardar sincronização de `selectionchange` → inserir via `execCommand('insertText')` (ou `ClipboardEvent('paste')` com `DataTransfer` para múltiplos parágrafos/fallback) e verificar o estado reconciliado.
-   - **HTML `contenteditable` simples (não gerenciado):** se houver formatação inline real (`<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<s>`, `<a>`, `<mark>`) ou múltiplos blocos `<p>`, aplicar hunks localizados (`computeTextDiffHunks`) sobre nós `Text` elegíveis (ignorando `<code>`, `<pre>` e `contenteditable="false"`), preservando negrito, itálico e links ao redor; caso contrário, substituir atomicamente com `Range.selectNodeContents(el)` + `execCommand('insertText')`.
+   - **Editores gerenciados por estado virtual (Lexical / WhatsApp Web, Draft.js / X, Slate, ProseMirror / Notion, Quill / LinkedIn):** nunca aplicar múltiplos hunks síncronos no DOM (o Lexical sincroniza `window.getSelection()` de forma assíncrona via `selectionchange`, o que faz substituições síncronas subsequentes concatenarem no cursor antigo). Em vez disso, executar **substituição atômica única assíncrona**: focar o campo → selecionar todo o conteúdo → aguardar sincronização de `selectionchange` → inserir via `execCommand('insertText')` (ou `ClipboardEvent('paste')` com `DataTransfer` para múltiplos parágrafos/fallback) e verificar o estado reconciliado após `requestAnimationFrame` (mesmo quando `beforeinput.preventDefault()` faz `execCommand` retornar `false`).
+   - **HTML `contenteditable` simples (não gerenciado):** se houver formatação inline real (`<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<s>`, `<a>`, `<mark>`) ou múltiplos blocos `<p>`, aplicar hunks localizados (`computeTextDiffHunks`) sobre nós `Text` elegíveis (ignorando e protegendo `<code>`, `<pre>` e `contenteditable="false"` contra ranges que os atravessem), preservando negrito, itálico e links ao redor; caso contrário, substituir atomicamente com `Range.selectNodeContents(el)` + `execCommand('insertText')`.
 4. **Verificação pós-aplicação:**
    - Conferir se o texto no DOM refletiu a atualização. Se o editor bloquear a mutação programática, reportar `APPLY_FAILED` de forma segura sem corromper o conteúdo.
 
@@ -51,16 +51,16 @@ A extensão precisa substituir o texto corrigido (campo completo ou seleção pa
 
 ### 5. Matriz de Validação de Compatibilidade
 
-| Alvo / Site                                  | Tipo de Editor                         | Estratégia Esperada                                                                      | Status de Validação                                  |
-| -------------------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| Formulários HTML simples (`playground.html`) | `input`, `textarea`, `contenteditable` | `execCommand('insertText')` + fallback setter nativo                                     | Pendente (Fase 4/6 — E2E Playwright)                 |
-| SPA controlado (React/Vue em fixture local)  | `input` / `textarea` controlado        | `execCommand('insertText')` + fallback prototype setter + `input`/`change`               | Pendente (Fase 4/6 — E2E Playwright)                 |
-| Gmail (composição de e-mail)                 | `contenteditable` rico                 | `Range` + `execCommand('insertText')` por bloco                                          | Pendente (validação manual pós-Fase 4)               |
-| LinkedIn (postagens/mensagens)               | `contenteditable` (Quill/ProseMirror)  | `Range` + `execCommand('insertText')`                                                    | Pendente (validação manual pós-Fase 4)               |
-| X (compositor de post)                       | `contenteditable` (Draft.js)           | `Range` + `execCommand('insertText')` + verificação pós-aplicação                        | Pendente (validação manual pós-Fase 4)               |
-| WhatsApp Web                                 | `contenteditable` (Lexical)            | Substituição atômica assíncrona (`selectAll` + `selectionchange` + `insertText`/`paste`) | Corrigido após teste real (validação final pendente) |
-| Notion                                       | `contenteditable` por blocos           | `Range` + `execCommand('insertText')` por bloco                                          | Pendente (validação manual pós-Fase 4)               |
-| Google Docs                                  | Canvas (`.kix-appview-editor`)         | Bloqueado explicitamente (não exibir ícone)                                              | Pendente (Fase 2/4/6)                                |
+| Alvo / Site                                  | Tipo de Editor                         | Estratégia Aplicada                                                                       | Status de Validação                                                                     |
+| -------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Formulários HTML simples (`playground.html`) | `input`, `textarea`, `contenteditable` | `execCommand('insertText')` + fallback setter nativo + hunks localizados (`<b>`/`<code>`) | Validado (E2E Playwright em Chromium real — `Ctrl+Z` nativo e botão Desfazer)           |
+| SPA controlado (React/Vue em fixture local)  | `input` / `textarea` controlado        | `execCommand('insertText')` + fallback prototype setter + `input`/`change`                | Validado (E2E Playwright em Chromium real — espelho de estado controlado atualizado)    |
+| WhatsApp Web                                 | `contenteditable` (Lexical)            | Substituição atômica assíncrona (`selectAll` + `selectionchange` + `insertText`/`paste`)  | Validado (teste manual real no Chrome + E2E Playwright com 1 mutação atômica Lexical)   |
+| Google Docs                                  | Canvas (`.kix-appview-editor`)         | Bloqueado explicitamente (fail-closed, não exibir ícone)                                  | Validado (unitário + E2E Playwright — ícone oculto e zero chamadas de rede)             |
+| Gmail (composição de e-mail)                 | `contenteditable` rico                 | Hunks localizados / `Range` + `execCommand('insertText')`                                 | Pendente de validação manual em conta real (coberto via fixture `contenteditable` rico) |
+| LinkedIn (postagens/mensagens)               | `contenteditable` (Quill/ProseMirror)  | Substituição atômica assíncrona em editor gerenciado                                      | Pendente de validação manual em conta real (coberto via seletor de editor gerenciado)   |
+| X (compositor de post)                       | `contenteditable` (Draft.js)           | Substituição atômica assíncrona + verificação pós-aplicação                               | Pendente de validação manual em conta real (coberto via seletor de editor gerenciado)   |
+| Notion                                       | `contenteditable` por blocos           | Substituição atômica / `Range` + `execCommand('insertText')`                              | Pendente de validação manual em conta real                                              |
 
 ## Alternativas consideradas
 

@@ -68,7 +68,11 @@ function buildGeminiPayload(systemInstruction: string, userContent: string): str
       responseSchema: {
         type: 'OBJECT',
         properties: {
-          correctedText: { type: 'STRING' },
+          correctedText: {
+            type: 'STRING',
+            description:
+              'Texto integral revisado em português do Brasil com ortografia, acentuação, vírgulas, pontuação, concordância e semântica corrigidas.',
+          },
         },
         required: ['correctedText'],
       },

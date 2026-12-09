@@ -207,6 +207,90 @@ describe('text-applier, undo-manager e concorrência', () => {
     expect(editor.querySelector('b')?.textContent).toBe('negrito');
   });
 
+  it('nunca apaga bloco <code> quando há nó de texto após <code> em contenteditable rico', async () => {
+    const editor = document.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+
+    editor.appendChild(document.createTextNode('Nos '));
+    const bold = document.createElement('b');
+    bold.textContent = 'negrito';
+    editor.appendChild(bold);
+    editor.appendChild(document.createTextNode(' e fui amanha '));
+    const code = document.createElement('code');
+    code.textContent = 'const manter = 1;';
+    editor.appendChild(code);
+    editor.appendChild(document.createTextNode('\n      '));
+    document.body.appendChild(editor);
+
+    const snapshot = captureFieldSnapshot(editor);
+    const res = await applyFieldReplacement(editor, snapshot, 'Nós negrito e fui amanhã. ');
+    expect(res.ok).toBe(true);
+    expect(editor.querySelector('b')?.textContent).toBe('negrito');
+    expect(editor.querySelector('code')?.textContent).toBe('const manter = 1;');
+    expect(editor.textContent).toContain('amanhã.');
+  });
+
+  it('reconhece reconciliação de editor gerenciado mesmo quando execCommand retorna false por beforeinput.preventDefault()', async () => {
+    const lexicalRoot = document.createElement('div');
+    lexicalRoot.setAttribute('contenteditable', 'true');
+    lexicalRoot.setAttribute('data-lexical-editor', 'true');
+    const p = document.createElement('p');
+    const span = document.createElement('span');
+    span.setAttribute('data-lexical-text', 'true');
+    span.textContent = 'Nos vai amanha';
+    p.appendChild(span);
+    lexicalRoot.appendChild(p);
+    document.body.appendChild(lexicalRoot);
+
+    const execMock = vi.fn((command: string, _showUi: boolean, value?: string) => {
+      if (command === 'insertText' && typeof value === 'string') {
+        span.textContent = value;
+        return false;
+      }
+      return false;
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execMock,
+    });
+
+    const snapshot = captureFieldSnapshot(lexicalRoot);
+    const res = await applyFieldReplacement(lexicalRoot, snapshot, 'Nós vamos amanhã.');
+    expect(res).toEqual({ ok: true, value: { usedNativeUndo: true } });
+    expect(execMock).toHaveBeenCalledTimes(1);
+    expect(span.textContent).toBe('Nós vamos amanhã.');
+  });
+
+  it('remove vírgula incorreta e insere pontuação em contenteditable rico usando execCommand("delete") quando replacement é vazio', async () => {
+    const editor = document.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+    editor.appendChild(document.createTextNode('O sistema, '));
+    const bold = document.createElement('b');
+    bold.textContent = 'parou';
+    editor.appendChild(bold);
+    editor.appendChild(document.createTextNode(' ontem mas voltou'));
+    document.body.appendChild(editor);
+
+    const commandsCalled: string[] = [];
+    const execMock = vi.fn((command: string) => {
+      commandsCalled.push(command);
+      return false;
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execMock,
+    });
+
+    const snapshot = captureFieldSnapshot(editor);
+    const res = await applyFieldReplacement(editor, snapshot, 'O sistema parou ontem, mas voltou.');
+    expect(res.ok).toBe(true);
+    expect(commandsCalled).toContain('delete');
+    expect(editor.querySelector('b')?.textContent).toBe('parou');
+    expect(readContentEditableText(editor)).toBe('O sistema parou ontem, mas voltou.');
+  });
+
   it('preserva múltiplos parágrafos <p> em contenteditable não gerenciado', async () => {
     const editor = document.createElement('div');
     editor.setAttribute('contenteditable', 'true');
