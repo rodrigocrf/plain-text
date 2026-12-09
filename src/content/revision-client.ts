@@ -1,0 +1,174 @@
+import {
+  createRevisionError,
+  err,
+  ok,
+  type Result,
+  type RevisionError,
+  type RevisionErrorCode,
+} from '@/core/errors/app-error';
+import { PROTOCOL_VERSION, SUPPORTED_LANGUAGE, type ProviderId } from '@/shared/constants';
+import type { ContentRuntimeRequest } from '@/shared/messages';
+import { isPlainRecord, isProviderId, type PublicConfig } from '@/shared/storage-schema';
+
+export interface RevisionSuccessData {
+  readonly correctedText: string;
+  readonly correctionCount: number;
+  readonly providerId: ProviderId;
+}
+
+const KNOWN_ERROR_CODES = new Set<string>([
+  'CONSENT_REQUIRED',
+  'API_KEY_MISSING',
+  'PROVIDER_DISABLED',
+  'SENSITIVE_FIELD_BLOCKED',
+  'SENSITIVE_CONTENT_DETECTED',
+  'TEXT_TOO_LONG',
+  'RATE_LIMITED',
+  'TIMEOUT',
+  'NETWORK_ERROR',
+  'PROVIDER_UNAVAILABLE',
+  'INVALID_MODEL_OUTPUT',
+  'CONCURRENT_EDIT_CONFLICT',
+  'APPLY_FAILED',
+  'INVALID_PAYLOAD',
+]);
+
+function isRevisionErrorCode(value: unknown): value is RevisionErrorCode {
+  return typeof value === 'string' && KNOWN_ERROR_CODES.has(value);
+}
+
+function parseRevisionError(raw: unknown): RevisionError {
+  if (!isPlainRecord(raw) || !isRevisionErrorCode(raw['code'])) {
+    return createRevisionError('PROVIDER_UNAVAILABLE', true);
+  }
+  const retryable = typeof raw['retryable'] === 'boolean' ? raw['retryable'] : false;
+  const retryAfterMs =
+    typeof raw['retryAfterMs'] === 'number' && Number.isFinite(raw['retryAfterMs'])
+      ? raw['retryAfterMs']
+      : undefined;
+  return createRevisionError(raw['code'], retryable, retryAfterMs);
+}
+
+function getRuntimeSendMessage(): ((msg: unknown) => Promise<unknown>) | null {
+  const maybeChrome: unknown = Reflect.get(globalThis, 'chrome');
+  if (typeof maybeChrome !== 'object' || maybeChrome === null) {
+    return null;
+  }
+  const maybeRuntime: unknown = Reflect.get(maybeChrome, 'runtime');
+  if (typeof maybeRuntime !== 'object' || maybeRuntime === null) {
+    return null;
+  }
+  if (typeof Reflect.get(maybeRuntime, 'sendMessage') !== 'function') {
+    return null;
+  }
+  return (msg: unknown) => chrome.runtime.sendMessage(msg);
+}
+
+function createRequestId(): string {
+  return crypto.randomUUID();
+}
+
+async function sendRuntimeRequest(request: ContentRuntimeRequest): Promise<unknown> {
+  const send = getRuntimeSendMessage();
+  if (!send) {
+    return null;
+  }
+  return send(request);
+}
+
+export async function requestOpenOptions(): Promise<boolean> {
+  try {
+    const raw = await sendRuntimeRequest({
+      type: 'OPEN_OPTIONS',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+    });
+    return isPlainRecord(raw) && raw['ok'] === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function requestMarkOnboardingSeen(): Promise<boolean> {
+  try {
+    const raw = await sendRuntimeRequest({
+      type: 'MARK_ONBOARDING_SEEN',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+    });
+    return isPlainRecord(raw) && raw['ok'] === true;
+  } catch {
+    return false;
+  }
+}
+
+function parsePublicConfig(raw: unknown): PublicConfig | null {
+  if (!isPlainRecord(raw) || raw['ok'] !== true || !isPlainRecord(raw['config'])) {
+    return null;
+  }
+  const cfg = raw['config'];
+  if (
+    !isProviderId(cfg['activeProvider']) ||
+    typeof cfg['hasConsentForActiveProvider'] !== 'boolean' ||
+    typeof cfg['isDomainDisabled'] !== 'boolean' ||
+    typeof cfg['hasSeenOnboardingTooltip'] !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    activeProvider: cfg['activeProvider'],
+    hasConsentForActiveProvider: cfg['hasConsentForActiveProvider'],
+    isDomainDisabled: cfg['isDomainDisabled'],
+    hasSeenOnboardingTooltip: cfg['hasSeenOnboardingTooltip'],
+  };
+}
+
+export async function requestPublicConfig(): Promise<PublicConfig | null> {
+  try {
+    const raw = await sendRuntimeRequest({
+      type: 'GET_PUBLIC_CONFIG',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+    });
+    return parsePublicConfig(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function requestTextRevision(
+  text: string
+): Promise<Result<RevisionSuccessData, RevisionError>> {
+  let raw: unknown;
+  try {
+    raw = await sendRuntimeRequest({
+      type: 'REVISE_TEXT',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+      text,
+      language: SUPPORTED_LANGUAGE,
+    });
+  } catch {
+    return err(createRevisionError('NETWORK_ERROR', true));
+  }
+
+  if (!isPlainRecord(raw)) {
+    return err(createRevisionError('PROVIDER_UNAVAILABLE', true));
+  }
+
+  if (raw['ok'] === true) {
+    const correctedText = raw['correctedText'];
+    const correctionCount = raw['correctionCount'];
+    const providerId = raw['providerId'];
+    if (
+      typeof correctedText === 'string' &&
+      typeof correctionCount === 'number' &&
+      isProviderId(providerId)
+    ) {
+      return ok({ correctedText, correctionCount, providerId });
+    }
+    return err(createRevisionError('INVALID_MODEL_OUTPUT', false));
+  }
+
+  return err(parseRevisionError(raw['error']));
+}

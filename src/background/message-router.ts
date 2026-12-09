@@ -1,0 +1,178 @@
+import { createRevisionError } from '@/core/errors/app-error';
+import { isSupportedPageOrigin } from '@/core/security/sensitive-field';
+import type { RevisionService } from '@/background/revision-service';
+import type { StorageService } from '@/background/storage-service';
+import { logSafe } from '@/shared/logger';
+import {
+  parseContentRuntimeRequest,
+  parseOptionsRuntimeRequest,
+  type AckResponse,
+  type PublicConfigResponse,
+  type ReviseTextResponse,
+} from '@/shared/messages';
+import { hasActiveConsent, isHostnameDisabled } from '@/shared/storage-schema';
+
+export type RouterResponse = ReviseTextResponse | PublicConfigResponse | AckResponse;
+
+export interface MessageSenderInfo {
+  readonly id?: string | undefined;
+  readonly url?: string | undefined;
+  readonly tab?: { readonly id?: number | undefined } | undefined;
+}
+
+export interface MessageRouterDeps {
+  readonly runtimeId: string;
+  readonly allowLocalhostHttp: boolean;
+  readonly storage: StorageService;
+  readonly revisionService: RevisionService;
+  readonly openOptionsPage: () => Promise<void>;
+}
+
+function parseSenderUrl(rawUrl: string | undefined): URL | null {
+  if (!rawUrl) {
+    return null;
+  }
+  try {
+    return new URL(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
+export function isTrustedContentSender(
+  sender: MessageSenderInfo,
+  runtimeId: string,
+  allowLocalhostHttp: boolean
+): boolean {
+  if (sender.id !== runtimeId) {
+    return false;
+  }
+  if (typeof sender.tab?.id !== 'number') {
+    return false;
+  }
+  const parsed = parseSenderUrl(sender.url);
+  if (!parsed) {
+    return false;
+  }
+  return isSupportedPageOrigin(parsed.protocol, parsed.hostname, allowLocalhostHttp);
+}
+
+export function isTrustedExtensionPageSender(
+  sender: MessageSenderInfo,
+  runtimeId: string
+): boolean {
+  if (sender.id !== runtimeId) {
+    return false;
+  }
+  const expectedPrefix = `chrome-extension://${runtimeId}/`;
+  return (sender.url ?? '').startsWith(expectedPrefix);
+}
+
+async function handleExtensionPageMessage(
+  rawMsg: unknown,
+  deps: MessageRouterDeps
+): Promise<AckResponse> {
+  const parsed = parseOptionsRuntimeRequest(rawMsg);
+  if (!parsed.ok) {
+    return { ok: false, requestId: 'unknown', error: parsed.error };
+  }
+
+  const result = await deps.revisionService.testProviderConnection(parsed.value.providerId);
+  if (!result.ok) {
+    return { ok: false, requestId: parsed.value.requestId, error: result.error };
+  }
+  return { ok: true, requestId: parsed.value.requestId };
+}
+
+async function handleGetPublicConfig(
+  requestId: string,
+  senderHostname: string,
+  deps: MessageRouterDeps
+): Promise<PublicConfigResponse> {
+  const [settings, hasSeenOnboardingTooltip] = await Promise.all([
+    deps.storage.getSettings(),
+    deps.storage.hasSeenOnboardingTooltip(),
+  ]);
+  return {
+    ok: true,
+    requestId,
+    config: {
+      activeProvider: settings.activeProvider,
+      hasConsentForActiveProvider: hasActiveConsent(settings, settings.activeProvider),
+      isDomainDisabled: isHostnameDisabled(senderHostname, settings.disabledDomains),
+      hasSeenOnboardingTooltip,
+    },
+  };
+}
+
+async function handleContentMessage(
+  rawMsg: unknown,
+  senderHostname: string,
+  deps: MessageRouterDeps
+): Promise<RouterResponse> {
+  const parsed = parseContentRuntimeRequest(rawMsg);
+  if (!parsed.ok) {
+    return { ok: false, requestId: 'unknown', error: parsed.error };
+  }
+
+  const req = parsed.value;
+  if (req.type === 'OPEN_OPTIONS') {
+    await deps.openOptionsPage();
+    return { ok: true, requestId: req.requestId };
+  }
+
+  if (req.type === 'MARK_ONBOARDING_SEEN') {
+    await deps.storage.markOnboardingTooltipSeen();
+    return { ok: true, requestId: req.requestId };
+  }
+
+  if (req.type === 'GET_PUBLIC_CONFIG') {
+    return handleGetPublicConfig(req.requestId, senderHostname, deps);
+  }
+
+  const revision = await deps.revisionService.reviseText({
+    requestId: req.requestId,
+    text: req.text,
+    language: req.language,
+    senderHostname,
+  });
+
+  if (!revision.ok) {
+    return { ok: false, requestId: req.requestId, error: revision.error };
+  }
+
+  return {
+    ok: true,
+    requestId: req.requestId,
+    correctedText: revision.value.correctedText,
+    correctionCount: revision.value.correctionCount,
+    providerId: revision.value.providerId,
+  };
+}
+
+export async function routeRuntimeMessage(
+  rawMsg: unknown,
+  sender: MessageSenderInfo,
+  deps: MessageRouterDeps
+): Promise<RouterResponse | null> {
+  if (isTrustedExtensionPageSender(sender, deps.runtimeId)) {
+    return handleExtensionPageMessage(rawMsg, deps);
+  }
+
+  if (!isTrustedContentSender(sender, deps.runtimeId, deps.allowLocalhostHttp)) {
+    logSafe('warn', { event: 'untrusted_sender_rejected' });
+    return null;
+  }
+
+  const senderHostname = parseSenderUrl(sender.url)?.hostname ?? '';
+  try {
+    return await handleContentMessage(rawMsg, senderHostname, deps);
+  } catch {
+    logSafe('error', { event: 'message_router_unhandled_error' });
+    return {
+      ok: false,
+      requestId: 'unknown',
+      error: createRevisionError('PROVIDER_UNAVAILABLE', true),
+    };
+  }
+}

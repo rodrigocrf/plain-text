@@ -1,6 +1,11 @@
 import { createRevisionError, type RevisionError } from '@/core/errors/app-error';
 import { logSafe } from '@/shared/logger';
 import { detectEligibleField, type EditableFieldElement } from '@/content/field-detector';
+import {
+  requestMarkOnboardingSeen,
+  requestOpenOptions,
+  requestPublicConfig,
+} from '@/content/revision-client';
 import { ShadowHost } from '@/content/ui/shadow-host';
 import { StatusPopover } from '@/content/ui/status-popover';
 import { OnboardingTooltip } from '@/content/ui/tooltip';
@@ -110,6 +115,7 @@ class FieldUiController {
 
   private activeField: EditableFieldElement | null = null;
   private hasSeenTooltip = false;
+  private isDomainDisabled = false;
   private rafId: number | null = null;
 
   constructor(options: ContentScriptOptions) {
@@ -132,7 +138,12 @@ class FieldUiController {
       this.doc
     );
     this.tooltip = new OnboardingTooltip(this.shadowHost.container, this.doc);
-    this.popover = this.createPopover(options.onOpenOptionsRequested);
+    this.popover = this.createPopover(
+      options.onOpenOptionsRequested ??
+        (() => {
+          void requestOpenOptions();
+        })
+    );
     this.resizeObserver = this.createResizeObserver();
   }
 
@@ -176,7 +187,17 @@ class FieldUiController {
 
   private async loadOnboardingState(): Promise<void> {
     try {
-      this.hasSeenTooltip = await this.onboardingStorage.hasSeenTooltip();
+      const publicConfig = await requestPublicConfig();
+      if (publicConfig) {
+        this.isDomainDisabled = publicConfig.isDomainDisabled;
+        this.hasSeenTooltip = publicConfig.hasSeenOnboardingTooltip;
+      } else {
+        this.hasSeenTooltip = await this.onboardingStorage.hasSeenTooltip();
+      }
+      if (this.isDomainDisabled) {
+        this.detachField();
+        return;
+      }
       if (this.hasSeenTooltip) {
         this.tooltip.hide();
         this.triggerButton.setDescribedBy(null);
@@ -188,6 +209,11 @@ class FieldUiController {
   }
 
   private readonly handleFocusIn = (event: FocusEvent): void => {
+    if (this.isDomainDisabled) {
+      this.detachField();
+      return;
+    }
+
     const detected = detectEligibleField(event.target, {
       allowLocalhostHttp: this.allowLocalhostHttp,
     });
@@ -331,7 +357,10 @@ class FieldUiController {
     this.tooltip.hide();
     this.triggerButton.setDescribedBy(null);
     try {
-      await this.onboardingStorage.markTooltipSeen();
+      const persistedViaWorker = await requestMarkOnboardingSeen();
+      if (!persistedViaWorker) {
+        await this.onboardingStorage.markTooltipSeen();
+      }
     } catch {
       logSafe('warn', { event: 'onboarding_storage_write_failed' });
     }

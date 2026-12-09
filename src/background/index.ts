@@ -1,11 +1,46 @@
+import { routeRuntimeMessage, type MessageRouterDeps } from '@/background/message-router';
+import { ChromeSessionRateLimitStore, SlidingWindowRateLimiter } from '@/background/rate-limiter';
+import { RevisionService } from '@/background/revision-service';
+import { ChromeStorageService } from '@/background/storage-service';
 import { logSafe } from '@/shared/logger';
 
+function createDefaultRouterDeps(): MessageRouterDeps {
+  const storage = new ChromeStorageService();
+  const rateLimiter = new SlidingWindowRateLimiter({
+    store: new ChromeSessionRateLimitStore(),
+  });
+  const revisionService = new RevisionService({ storage, rateLimiter });
+
+  return {
+    runtimeId: chrome.runtime.id,
+    allowLocalhostHttp: import.meta.env.MODE === 'e2e',
+    storage,
+    revisionService,
+    openOptionsPage: () => chrome.runtime.openOptionsPage(),
+  };
+}
+
 export function registerBackgroundListeners(): void {
+  const deps = createDefaultRouterDeps();
+
   chrome.runtime.onInstalled.addListener((details) => {
     logSafe('info', { event: `extension_installed_${details.reason}` });
   });
 
   chrome.action.onClicked.addListener(() => {
     void chrome.runtime.openOptionsPage();
+  });
+
+  chrome.runtime.onMessage.addListener((rawMsg: unknown, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id) {
+      return false;
+    }
+
+    void routeRuntimeMessage(rawMsg, sender, deps).then((response) => {
+      if (response !== null) {
+        sendResponse(response);
+      }
+    });
+    return true;
   });
 }
