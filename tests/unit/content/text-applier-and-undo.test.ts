@@ -1,0 +1,269 @@
+// @vitest-environment happy-dom
+// @vitest-environment-options { "url": "https://app.exemplo.com.br/editor" }
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ok } from '@/core/errors/app-error';
+import { SHADOW_HOST_TAG } from '@/content/field-detector';
+import {
+  captureFieldSnapshot,
+  hasFieldChangedSinceSnapshot,
+  readContentEditableText,
+} from '@/content/field-snapshot';
+import { initializeContentScript, type OnboardingStorage } from '@/content/index';
+import { applyFieldReplacement } from '@/content/text-applier';
+import { UndoManager } from '@/content/undo-manager';
+
+function mockVisibleRect(el: HTMLElement): void {
+  vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+    x: 40,
+    y: 80,
+    width: 360,
+    height: 120,
+    top: 80,
+    right: 400,
+    bottom: 200,
+    left: 40,
+    toJSON: () => ({}),
+  });
+}
+
+function createSeenOnboardingStorage(): OnboardingStorage {
+  return {
+    hasSeenTooltip: () => Promise.resolve(true),
+    markTooltipSeen: () => Promise.resolve(),
+  };
+}
+
+function getOpenShadowRoot(): ShadowRoot {
+  const host = document.querySelector(SHADOW_HOST_TAG);
+  if (!host?.shadowRoot) {
+    throw new Error('ShadowRoot aberto não encontrado.');
+  }
+  return host.shadowRoot;
+}
+
+describe('text-applier, undo-manager e concorrência', () => {
+  beforeEach(() => {
+    document.body.replaceChildren();
+  });
+
+  afterEach(() => {
+    document.querySelector(SHADOW_HOST_TAG)?.remove();
+    Reflect.deleteProperty(document, 'execCommand');
+  });
+
+  it('substitui texto em textarea preservando quebras de linha, disparando input/change e permitindo desfazer', () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai amanha\n\nTudo bem';
+    document.body.appendChild(textarea);
+    textarea.setSelectionRange(6, 6);
+
+    const inputSpy = vi.fn();
+    const changeSpy = vi.fn();
+    textarea.addEventListener('input', inputSpy);
+    textarea.addEventListener('change', changeSpy);
+
+    const snapshot = captureFieldSnapshot(textarea);
+    const undoManager = new UndoManager();
+    undoManager.captureBeforeApply(textarea, snapshot);
+
+    const applied = applyFieldReplacement(textarea, snapshot, 'Nós vamos amanhã.\n\nTudo bem?');
+    expect(applied.ok).toBe(true);
+    expect(textarea.value).toBe('Nós vamos amanhã.\n\nTudo bem?');
+    expect(inputSpy).toHaveBeenCalledTimes(1);
+    expect(changeSpy).toHaveBeenCalledTimes(1);
+    expect(textarea.selectionStart).toBe(6);
+
+    expect(undoManager.undo(textarea)).toBe(true);
+    expect(textarea.value).toBe('Nos vai amanha\n\nTudo bem');
+  });
+
+  it('substitui apenas o trecho selecionado em input e posiciona o cursor ao final da substituição', () => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = 'Prefixo nos vai amanha sufixo';
+    document.body.appendChild(input);
+    input.setSelectionRange(8, 22);
+
+    const snapshot = captureFieldSnapshot(input);
+    expect(snapshot.hasSelection).toBe(true);
+    expect(snapshot.targetText).toBe('nos vai amanha');
+
+    const res = applyFieldReplacement(input, snapshot, 'nós vamos amanhã');
+    expect(res.ok).toBe(true);
+    expect(input.value).toBe('Prefixo nós vamos amanhã sufixo');
+    expect(input.selectionStart).toBe(8 + 'nós vamos amanhã'.length);
+  });
+
+  it('usa execCommand("insertText") como caminho preferencial para preservar Ctrl+Z nativo no Chromium', () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Texto errado';
+    document.body.appendChild(textarea);
+
+    const execMock = vi.fn((command: string, _showUi: boolean, value: string) => {
+      if (command === 'insertText') {
+        textarea.value = value;
+        return true;
+      }
+      return false;
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execMock,
+    });
+
+    const snapshot = captureFieldSnapshot(textarea);
+    const result = applyFieldReplacement(textarea, snapshot, 'Texto corrigido.');
+    expect(result).toEqual({ ok: true, value: { usedNativeUndo: true } });
+    expect(execMock).toHaveBeenCalledWith('insertText', false, 'Texto corrigido.');
+    expect(textarea.value).toBe('Texto corrigido.');
+  });
+
+  it('preserva marcações <b> e <a> em contenteditable rico e ignora blocos <code>', () => {
+    const editor = document.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+
+    editor.appendChild(document.createTextNode('Nos '));
+    const bold = document.createElement('b');
+    bold.textContent = 'negrito';
+    editor.appendChild(bold);
+    editor.appendChild(document.createTextNode(' e fui amanha '));
+    const code = document.createElement('code');
+    code.textContent = 'const naoMexer = 1;';
+    editor.appendChild(code);
+    document.body.appendChild(editor);
+
+    expect(readContentEditableText(editor)).toBe('Nos negrito e fui amanha ');
+
+    const snapshot = captureFieldSnapshot(editor);
+    const undoManager = new UndoManager();
+    undoManager.captureBeforeApply(editor, snapshot);
+
+    const res = applyFieldReplacement(editor, snapshot, 'Nós negrito e fui amanhã. ');
+    expect(res.ok).toBe(true);
+    expect(editor.querySelector('b')?.textContent).toBe('negrito');
+    expect(editor.querySelector('code')?.textContent).toBe('const naoMexer = 1;');
+    expect(readContentEditableText(editor)).toBe('Nós negrito e fui amanhã. ');
+
+    expect(undoManager.undo(editor)).toBe(true);
+    expect(readContentEditableText(editor)).toBe('Nos negrito e fui amanha ');
+    expect(editor.querySelector('b')?.textContent).toBe('negrito');
+  });
+
+  it('preserva múltiplos parágrafos <p> em contenteditable', () => {
+    const editor = document.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+    const p1 = document.createElement('p');
+    p1.textContent = 'Primeiro paragrafo';
+    const p2 = document.createElement('p');
+    p2.textContent = 'Segundo paragrafo';
+    editor.appendChild(p1);
+    editor.appendChild(p2);
+    document.body.appendChild(editor);
+
+    const snapshot = captureFieldSnapshot(editor);
+    expect(snapshot.targetText).toBe('Primeiro paragrafo\nSegundo paragrafo');
+
+    const res = applyFieldReplacement(editor, snapshot, 'Primeiro parágrafo.\nSegundo parágrafo.');
+    expect(res.ok).toBe(true);
+    expect(p1.textContent).toBe('Primeiro parágrafo.');
+    expect(p2.textContent).toBe('Segundo parágrafo.');
+  });
+
+  it('detecta edição concorrente durante revisão assíncrona e recusa sobrescrever o campo', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai amanha';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    type RevisionFetchOk = ReturnType<
+      typeof ok<{ correctedText: string; correctionCount: number; providerId: 'gemini' }>
+    >;
+    const deferred: { resolve?: (val: RevisionFetchOk) => void } = {};
+    const deferredFetch = vi.fn(
+      () =>
+        new Promise<RevisionFetchOk>((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: createSeenOnboardingStorage(),
+      revisionFetcher: deferredFetch,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const trigger = shadow.querySelector<HTMLButtonElement>('[data-plain-text-trigger="true"]');
+    const popover = shadow.querySelector<HTMLDivElement>('[role="status"]');
+
+    const initialSnapshot = captureFieldSnapshot(textarea);
+    trigger?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      expect(deferredFetch).toHaveBeenCalledTimes(1);
+    });
+
+    // Usuário continua digitando enquanto a requisição está em andamento
+    textarea.value = 'Nos vai amanha e tambem depois';
+    expect(hasFieldChangedSinceSnapshot(textarea, initialSnapshot)).toBe(true);
+
+    deferred.resolve?.(
+      ok({
+        correctedText: 'Nós vamos amanhã.',
+        correctionCount: 3,
+        providerId: 'gemini',
+      })
+    );
+
+    await vi.waitFor(() => {
+      expect(trigger?.getAttribute('data-state')).toBe('error');
+    });
+
+    // Texto digitado pelo usuário permanece intacto
+    expect(textarea.value).toBe('Nos vai amanha e tambem depois');
+    expect(popover?.textContent).toContain('O texto mudou durante a revisão');
+
+    cleanup();
+  });
+
+  it('executa fluxo completo duplo clique -> aplica texto -> clica Desfazer restaurando original', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai amanha';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: createSeenOnboardingStorage(),
+      revisionFetcher: () =>
+        Promise.resolve(
+          ok({
+            correctedText: 'Nós vamos amanhã.',
+            correctionCount: 3,
+            providerId: 'gemini',
+          })
+        ),
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const trigger = shadow.querySelector<HTMLButtonElement>('[data-plain-text-trigger="true"]');
+    const undoBtn = shadow.querySelector<HTMLButtonElement>('[data-action="undo"]');
+
+    trigger?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(trigger?.getAttribute('data-state')).toBe('success');
+    });
+
+    expect(textarea.value).toBe('Nós vamos amanhã.');
+    expect(undoBtn?.hidden).toBe(false);
+
+    undoBtn?.click();
+    expect(textarea.value).toBe('Nos vai amanha');
+    expect(trigger?.getAttribute('data-state')).toBe('idle');
+
+    cleanup();
+  });
+});

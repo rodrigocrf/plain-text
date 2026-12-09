@@ -1,11 +1,18 @@
-import { createRevisionError, type RevisionError } from '@/core/errors/app-error';
+import { createRevisionError, type Result, type RevisionError } from '@/core/errors/app-error';
+import { detectSensitiveContent } from '@/core/security/sensitive-content';
+import { MAX_TEXT_LENGTH_CHARS } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
 import { detectEligibleField, type EditableFieldElement } from '@/content/field-detector';
+import { captureFieldSnapshot, hasFieldChangedSinceSnapshot } from '@/content/field-snapshot';
 import {
   requestMarkOnboardingSeen,
   requestOpenOptions,
   requestPublicConfig,
+  requestTextRevision,
+  type RevisionSuccessData,
 } from '@/content/revision-client';
+import { applyFieldReplacement } from '@/content/text-applier';
+import { UndoManager } from '@/content/undo-manager';
 import { ShadowHost } from '@/content/ui/shadow-host';
 import { StatusPopover } from '@/content/ui/status-popover';
 import { OnboardingTooltip } from '@/content/ui/tooltip';
@@ -33,12 +40,17 @@ export type RevisionTriggerHandler = (
   field: EditableFieldElement
 ) => Promise<RevisionOutcome | RevisionFailure>;
 
+export type TextRevisionFetcher = (
+  text: string
+) => Promise<Result<RevisionSuccessData, RevisionError>>;
+
 export interface ContentScriptOptions {
   readonly doc?: Document;
   readonly win?: Window;
   readonly shadowMode?: ShadowRootMode;
   readonly allowLocalhostHttp?: boolean;
   readonly onboardingStorage?: OnboardingStorage;
+  readonly revisionFetcher?: TextRevisionFetcher;
   readonly onRevisionRequested?: RevisionTriggerHandler;
   readonly onUndoRequested?: (field: EditableFieldElement) => void;
   readonly onOpenOptionsRequested?: () => void;
@@ -85,13 +97,6 @@ function createChromeOnboardingStorage(): OnboardingStorage {
   };
 }
 
-function defaultRevisionHandler(): Promise<RevisionOutcome | RevisionFailure> {
-  return Promise.resolve({
-    ok: false,
-    error: createRevisionError('CONSENT_REQUIRED', false),
-  });
-}
-
 function resolveDefaultShadowMode(): ShadowRootMode {
   return import.meta.env.MODE === 'e2e' ? 'open' : 'closed';
 }
@@ -100,13 +105,57 @@ function resolveDefaultAllowLocalhost(): boolean {
   return import.meta.env.MODE === 'e2e';
 }
 
+async function runDefaultRevisionFlow(
+  field: EditableFieldElement,
+  undoManager: UndoManager,
+  revisionFetcher: TextRevisionFetcher,
+  withApplyGuard: <T>(fn: () => T) => T
+): Promise<RevisionOutcome | RevisionFailure> {
+  const snapshot = captureFieldSnapshot(field);
+  if (snapshot.targetText.trim().length === 0) {
+    return { ok: true, correctionCount: 0, canUndo: false };
+  }
+  if (snapshot.targetText.length > MAX_TEXT_LENGTH_CHARS) {
+    return { ok: false, error: createRevisionError('TEXT_TOO_LONG', false) };
+  }
+  if (!detectSensitiveContent(snapshot.targetText).safe) {
+    return { ok: false, error: createRevisionError('SENSITIVE_CONTENT_DETECTED', false) };
+  }
+
+  const response = await revisionFetcher(snapshot.targetText);
+  if (!response.ok) {
+    return { ok: false, error: response.error };
+  }
+  if (hasFieldChangedSinceSnapshot(field, snapshot)) {
+    return { ok: false, error: createRevisionError('CONCURRENT_EDIT_CONFLICT', false) };
+  }
+  if (response.value.correctedText === snapshot.targetText) {
+    return { ok: true, correctionCount: 0, canUndo: false };
+  }
+
+  undoManager.captureBeforeApply(field, snapshot);
+  const applied = withApplyGuard(() =>
+    applyFieldReplacement(field, snapshot, response.value.correctedText)
+  );
+  if (!applied.ok) {
+    undoManager.clear(field);
+    return { ok: false, error: applied.error };
+  }
+  return {
+    ok: true,
+    correctionCount: Math.max(1, response.value.correctionCount),
+    canUndo: true,
+  };
+}
+
 class FieldUiController {
   private readonly doc: Document;
   private readonly win: Window;
   private readonly allowLocalhostHttp: boolean;
   private readonly onboardingStorage: OnboardingStorage;
+  private readonly undoManager = new UndoManager();
   private readonly onRevisionRequested: RevisionTriggerHandler;
-  private readonly onUndoRequested: ((field: EditableFieldElement) => void) | undefined;
+  private readonly onUndoRequested: (field: EditableFieldElement) => void;
   private readonly shadowHost: ShadowHost;
   private readonly triggerButton: TriggerButton;
   private readonly tooltip: OnboardingTooltip;
@@ -116,6 +165,7 @@ class FieldUiController {
   private activeField: EditableFieldElement | null = null;
   private hasSeenTooltip = false;
   private isDomainDisabled = false;
+  private isApplyingChange = false;
   private rafId: number | null = null;
 
   constructor(options: ContentScriptOptions) {
@@ -123,8 +173,21 @@ class FieldUiController {
     this.win = options.win ?? window;
     this.allowLocalhostHttp = options.allowLocalhostHttp ?? resolveDefaultAllowLocalhost();
     this.onboardingStorage = options.onboardingStorage ?? createChromeOnboardingStorage();
-    this.onRevisionRequested = options.onRevisionRequested ?? defaultRevisionHandler;
-    this.onUndoRequested = options.onUndoRequested;
+
+    const fetcher = options.revisionFetcher ?? requestTextRevision;
+    this.onRevisionRequested =
+      options.onRevisionRequested ??
+      ((field) =>
+        runDefaultRevisionFlow(field, this.undoManager, fetcher, (fn) =>
+          this.runWithApplyGuard(fn)
+        ));
+    this.onUndoRequested =
+      options.onUndoRequested ??
+      ((field) => {
+        this.runWithApplyGuard(() => {
+          this.undoManager.undo(field);
+        });
+      });
 
     this.shadowHost = new ShadowHost({
       doc: this.doc,
@@ -147,18 +210,27 @@ class FieldUiController {
     this.resizeObserver = this.createResizeObserver();
   }
 
-  private createPopover(onOpenOptionsRequested?: () => void): StatusPopover {
+  private runWithApplyGuard<T>(fn: () => T): T {
+    this.isApplyingChange = true;
+    try {
+      return fn();
+    } finally {
+      this.isApplyingChange = false;
+    }
+  }
+
+  private createPopover(onOpenOptionsRequested: () => void): StatusPopover {
     return new StatusPopover(
       this.shadowHost.container,
       {
         onUndo: () => {
-          if (this.activeField && this.onUndoRequested) {
+          if (this.activeField) {
             this.onUndoRequested(this.activeField);
             this.popover.hide();
             this.triggerButton.setState('idle');
           }
         },
-        ...(onOpenOptionsRequested ? { onOpenOptions: onOpenOptionsRequested } : {}),
+        onOpenOptions: onOpenOptionsRequested,
       },
       this.doc
     );
@@ -177,6 +249,7 @@ class FieldUiController {
     void this.loadOnboardingState();
     this.doc.addEventListener('focusin', this.handleFocusIn, true);
     this.doc.addEventListener('focusout', this.handleFocusOut, true);
+    this.doc.addEventListener('input', this.handleUserInput, true);
     this.win.addEventListener('scroll', this.handleViewportChange, true);
     this.win.addEventListener('resize', this.handleViewportChange, { passive: true });
 
@@ -207,6 +280,18 @@ class FieldUiController {
       logSafe('warn', { event: 'onboarding_storage_read_failed' });
     }
   }
+
+  private readonly handleUserInput = (event: Event): void => {
+    if (this.isApplyingChange || !this.activeField) {
+      return;
+    }
+    if (event.target instanceof Node && this.activeField.contains(event.target)) {
+      if (this.triggerButton.getState() === 'success') {
+        this.popover.hide();
+        this.triggerButton.setState('idle');
+      }
+    }
+  };
 
   private readonly handleFocusIn = (event: FocusEvent): void => {
     if (this.isDomainDisabled) {
@@ -374,6 +459,7 @@ class FieldUiController {
     this.resizeObserver?.disconnect();
     this.doc.removeEventListener('focusin', this.handleFocusIn, true);
     this.doc.removeEventListener('focusout', this.handleFocusOut, true);
+    this.doc.removeEventListener('input', this.handleUserInput, true);
     this.win.removeEventListener('scroll', this.handleViewportChange, true);
     this.win.removeEventListener('resize', this.handleViewportChange);
     this.shadowHost.destroy();
