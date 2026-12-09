@@ -1,0 +1,239 @@
+// @vitest-environment happy-dom
+// @vitest-environment-options { "url": "https://app.exemplo.com.br/editor" }
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRevisionError } from '@/core/errors/app-error';
+import { detectEligibleField, SHADOW_HOST_TAG } from '@/content/field-detector';
+import { initializeContentScript, type OnboardingStorage } from '@/content/index';
+
+function mockVisibleRect(el: HTMLElement): void {
+  vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+    x: 40,
+    y: 80,
+    width: 320,
+    height: 96,
+    top: 80,
+    right: 360,
+    bottom: 176,
+    left: 40,
+    toJSON: () => ({}),
+  });
+}
+
+function createMemoryOnboardingStorage(initialSeen = false): {
+  storage: OnboardingStorage;
+  markSpy: ReturnType<typeof vi.fn>;
+} {
+  let seen = initialSeen;
+  const markSpy = vi.fn(() => {
+    seen = true;
+    return Promise.resolve();
+  });
+  return {
+    storage: {
+      hasSeenTooltip: () => Promise.resolve(seen),
+      markTooltipSeen: markSpy,
+    },
+    markSpy,
+  };
+}
+
+function requireHtmlElement(root: ParentNode, selector: string): HTMLElement {
+  const el = root.querySelector(selector);
+  if (!(el instanceof HTMLElement)) {
+    throw new Error(`Elemento não encontrado: ${selector}`);
+  }
+  return el;
+}
+
+function getOpenShadowRoot(): ShadowRoot {
+  const host = document.querySelector(SHADOW_HOST_TAG);
+  if (!host?.shadowRoot) {
+    throw new Error('ShadowRoot aberto não encontrado no host.');
+  }
+  return host.shadowRoot;
+}
+
+describe('field-detector e UI em Shadow DOM', () => {
+  beforeEach(() => {
+    document.body.replaceChildren();
+  });
+
+  afterEach(() => {
+    document.querySelector(SHADOW_HOST_TAG)?.remove();
+  });
+
+  it('detecta textarea, resolve raiz de contenteditable e bloqueia campos sensíveis sem ler .value', () => {
+    const textarea = document.createElement('textarea');
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const detectedTextarea = detectEligibleField(textarea);
+    expect(detectedTextarea?.eligibility.allowed).toBe(true);
+
+    const editorRoot = document.createElement('div');
+    editorRoot.setAttribute('contenteditable', 'true');
+    mockVisibleRect(editorRoot);
+    const innerParagraph = document.createElement('p');
+    editorRoot.appendChild(innerParagraph);
+    document.body.appendChild(editorRoot);
+
+    const detectedEditable = detectEligibleField(innerParagraph);
+    expect(detectedEditable?.element).toBe(editorRoot);
+    expect(detectedEditable?.eligibility.allowed).toBe(true);
+
+    const passwordInput = document.createElement('input');
+    passwordInput.type = 'password';
+    mockVisibleRect(passwordInput);
+    const valueGetterSpy = vi.fn(() => 'segredo-super-confidencial');
+    Object.defineProperty(passwordInput, 'value', { get: valueGetterSpy });
+    document.body.appendChild(passwordInput);
+
+    const detectedPassword = detectEligibleField(passwordInput);
+    expect(detectedPassword?.eligibility).toEqual({
+      allowed: false,
+      reason: 'DISALLOWED_INPUT_TYPE',
+    });
+    expect(valueGetterSpy).not.toHaveBeenCalled();
+
+    const emailInput = document.createElement('input');
+    emailInput.type = 'email';
+    mockVisibleRect(emailInput);
+    document.body.appendChild(emailInput);
+    expect(detectEligibleField(emailInput)?.eligibility).toEqual({
+      allowed: false,
+      reason: 'DISALLOWED_INPUT_TYPE',
+    });
+
+    const gdocsWrapper = document.createElement('div');
+    gdocsWrapper.className = 'kix-appview-editor';
+    const gdocsInner = document.createElement('div');
+    gdocsInner.setAttribute('contenteditable', 'true');
+    mockVisibleRect(gdocsInner);
+    gdocsWrapper.appendChild(gdocsInner);
+    document.body.appendChild(gdocsWrapper);
+    expect(detectEligibleField(gdocsInner)?.eligibility).toEqual({
+      allowed: false,
+      reason: 'CANVAS_EDITOR',
+    });
+  });
+
+  it('usa Shadow DOM closed por padrão em produção e não muta estilos inline do campo', () => {
+    const textarea = document.createElement('textarea');
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(false);
+    const cleanup = initializeContentScript({ onboardingStorage: storage });
+
+    const host = document.querySelector(SHADOW_HOST_TAG);
+    expect(host).not.toBeNull();
+    expect(host?.shadowRoot).toBeNull();
+
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(textarea.getAttribute('style')).toBeNull();
+
+    cleanup();
+    expect(document.querySelector(SHADOW_HOST_TAG)).toBeNull();
+  });
+
+  it('exibe ícone e tooltip na 1ª vez, preserva foco no mousedown e executa ciclo duplo clique -> sucesso -> desfazer', async () => {
+    const textarea = document.createElement('textarea');
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage, markSpy } = createMemoryOnboardingStorage(false);
+    const onUndo = vi.fn();
+    const onRevision = vi.fn(() =>
+      Promise.resolve({ ok: true as const, correctionCount: 3, canUndo: true })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      onRevisionRequested: onRevision,
+      onUndoRequested: onUndo,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const tooltip = requireHtmlElement(shadow, '[role="tooltip"]');
+    const popover = requireHtmlElement(shadow, '[role="status"]');
+
+    expect(trigger.hidden).toBe(false);
+    expect(tooltip.hidden).toBe(false);
+    expect(tooltip.textContent).toBe('Dê dois cliques para corrigir');
+
+    const mouseDownEvent = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    trigger.dispatchEvent(mouseDownEvent);
+    expect(mouseDownEvent.defaultPrevented).toBe(true);
+
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(trigger.getAttribute('data-state')).toBe('success');
+    });
+
+    expect(onRevision).toHaveBeenCalledTimes(1);
+    expect(markSpy).toHaveBeenCalledTimes(1);
+    expect(tooltip.hidden).toBe(true);
+    expect(popover.hidden).toBe(false);
+    expect(popover.textContent).toContain('3 correções');
+
+    const undoBtn = requireHtmlElement(shadow, '[data-action="undo"]');
+    expect(undoBtn.hidden).toBe(false);
+    undoBtn.click();
+    expect(onUndo).toHaveBeenCalledWith(textarea);
+    expect(trigger.getAttribute('data-state')).toBe('idle');
+
+    const passwordInput = document.createElement('input');
+    passwordInput.type = 'password';
+    mockVisibleRect(passwordInput);
+    document.body.appendChild(passwordInput);
+    passwordInput.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(trigger.hidden).toBe(true);
+
+    cleanup();
+  });
+
+  it('exibe mensagem de erro acionável em pt-BR e botão de configurações para CONSENT_REQUIRED', async () => {
+    const textarea = document.createElement('textarea');
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const onOpenOptions = vi.fn();
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      onRevisionRequested: () =>
+        Promise.resolve({
+          ok: false as const,
+          error: createRevisionError('CONSENT_REQUIRED', false),
+        }),
+      onOpenOptionsRequested: onOpenOptions,
+    });
+
+    const shadow = document.querySelector(SHADOW_HOST_TAG)?.shadowRoot;
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = shadow?.querySelector<HTMLButtonElement>('[data-plain-text-trigger="true"]');
+    const popover = shadow?.querySelector<HTMLDivElement>('[role="status"]');
+    const optionsBtn = shadow?.querySelector<HTMLButtonElement>('[data-action="options"]');
+
+    trigger?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(trigger?.getAttribute('data-state')).toBe('error');
+    });
+
+    expect(popover?.getAttribute('data-variant')).toBe('error');
+    expect(popover?.textContent).toContain('termo de privacidade');
+    expect(optionsBtn?.hidden).toBe(false);
+
+    optionsBtn?.click();
+    expect(onOpenOptions).toHaveBeenCalledTimes(1);
+
+    cleanup();
+  });
+});

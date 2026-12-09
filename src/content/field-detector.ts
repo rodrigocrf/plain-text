@@ -1,0 +1,156 @@
+import {
+  evaluateFieldEligibility,
+  type FieldDescriptor,
+  type FieldEligibilityResult,
+} from '@/core/security/sensitive-field';
+
+export const SHADOW_HOST_TAG = 'plain-text-host';
+
+const CODE_EDITOR_SELECTOR = '.cm-editor, .monaco-editor, .ace_editor, code, pre';
+const CANVAS_EDITOR_SELECTOR =
+  'canvas, .kix-appview-editor, .docs-texteventtarget-iframe, .kix-canvas-tile-content, [data-canvas-editor="true"]';
+const OPT_OUT_SELECTOR = '[data-no-proofread], [data-1p-ignore], [data-lpignore="true"]';
+
+export type EditableFieldElement = HTMLInputElement | HTMLTextAreaElement | HTMLElement;
+
+export interface FieldDetectionOptions {
+  readonly allowLocalhostHttp?: boolean;
+}
+
+export interface DetectedField {
+  readonly element: EditableFieldElement;
+  readonly eligibility: FieldEligibilityResult;
+}
+
+function isHtmlElement(target: EventTarget | null): target is HTMLElement {
+  return target instanceof HTMLElement;
+}
+
+function isInputOrTextarea(el: HTMLElement): el is HTMLInputElement | HTMLTextAreaElement {
+  const tag = el.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea';
+}
+
+function resolveContentEditableRoot(el: HTMLElement): HTMLElement {
+  let current = el;
+  while (current.parentElement && current.parentElement.isContentEditable) {
+    current = current.parentElement;
+  }
+  return current;
+}
+
+export function resolveEditableElement(target: EventTarget | null): EditableFieldElement | null {
+  if (!isHtmlElement(target)) {
+    return null;
+  }
+  if (target.tagName.toLowerCase() === SHADOW_HOST_TAG) {
+    return null;
+  }
+  if (isInputOrTextarea(target)) {
+    return target;
+  }
+  if (target.isContentEditable) {
+    return resolveContentEditableRoot(target);
+  }
+  return null;
+}
+
+function collectInspectableAttributes(el: HTMLElement): string[] {
+  const values: string[] = [];
+  const staticAttrs = ['name', 'id', 'placeholder', 'aria-label', 'title'];
+  for (const attr of staticAttrs) {
+    const val = el.getAttribute(attr);
+    if (val) {
+      values.push(val);
+    }
+  }
+  for (const attr of Array.from(el.attributes)) {
+    if (attr.name.startsWith('data-')) {
+      values.push(attr.name);
+      if (attr.value) {
+        values.push(attr.value);
+      }
+    }
+  }
+  return values;
+}
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hidden) {
+    return false;
+  }
+  const win = el.ownerDocument.defaultView;
+  if (win) {
+    const style = win.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+  }
+  const rect = el.getBoundingClientRect();
+  const hasWidth = rect.width > 0 || el.offsetWidth > 0;
+  const hasHeight = rect.height > 0 || el.offsetHeight > 0;
+  return hasWidth && hasHeight;
+}
+
+function isCanvasEditorContext(el: HTMLElement): boolean {
+  if (el.closest(CANVAS_EDITOR_SELECTOR) !== null) {
+    return true;
+  }
+  const doc = el.ownerDocument;
+  const hostname = doc.defaultView?.location.hostname.toLowerCase() ?? '';
+  if (hostname === 'docs.google.com' && doc.querySelector('.kix-appview-editor') !== null) {
+    return true;
+  }
+  return false;
+}
+
+function resolveEffectiveSpellcheck(el: HTMLElement): string | null {
+  const explicit = el.closest('[spellcheck]')?.getAttribute('spellcheck');
+  return explicit ?? null;
+}
+
+function extractFieldDescriptor(
+  el: EditableFieldElement,
+  options: FieldDetectionOptions
+): FieldDescriptor {
+  const tagName = el.tagName.toLowerCase();
+  const isInput = tagName === 'input';
+  const inputType = isInput ? el.getAttribute('type') : null;
+  const isFormField = isInputOrTextarea(el);
+  const disabled = isFormField ? el.disabled : false;
+  const readOnly = isFormField ? el.readOnly : false;
+  const loc = el.ownerDocument.defaultView?.location;
+
+  return {
+    tagName,
+    inputType,
+    isContentEditable: el.isContentEditable,
+    contentEditableAttr: el.getAttribute('contenteditable'),
+    disabled,
+    readOnly,
+    ariaReadOnly: el.getAttribute('aria-readonly') === 'true',
+    isVisible: isElementVisible(el),
+    spellcheck: resolveEffectiveSpellcheck(el),
+    autocomplete: el.getAttribute('autocomplete'),
+    hasOptOutAttribute: el.closest(OPT_OUT_SELECTOR) !== null,
+    isInsideCodeEditor: el.closest(CODE_EDITOR_SELECTOR) !== null,
+    isInsideCanvasEditor: isCanvasEditorContext(el),
+    inspectableAttributes: collectInspectableAttributes(el),
+    pageProtocol: loc?.protocol ?? '',
+    pageHostname: loc?.hostname ?? '',
+    allowLocalhostHttp: options.allowLocalhostHttp === true,
+  };
+}
+
+export function detectEligibleField(
+  target: EventTarget | null,
+  options: FieldDetectionOptions = {}
+): DetectedField | null {
+  const element = resolveEditableElement(target);
+  if (!element) {
+    return null;
+  }
+  const descriptor = extractFieldDescriptor(element, options);
+  const eligibility = evaluateFieldEligibility(descriptor);
+  return { element, eligibility };
+}
