@@ -1,0 +1,26 @@
+:root {
+  color-scheme: light dark;
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+}
+
+body {
+  margin: 0;
+  padding: 24px;
+  line-height: 1.5;
+  max-width: 720px;
+}
+
+h1 {
+  margin-top: 0;
+  font-size: 1.5rem;
+}
+
+.status-note {
+  font-size: 0.95rem;
+  opacity: 0.85;
+}

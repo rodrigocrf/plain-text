@@ -1,6 +1,6 @@
 # Plain Text
 
-Extensão **open source** (Chromium Manifest V3) para **Google Chrome** e **Microsoft Edge** focada em revisão ortográfica, gramatical e de pontuação diretamente em campos de texto da web, construída em **Vanilla TypeScript + Shadow DOM** com foco em cibersegurança e privacidade (*privacy by design* / LGPD).
+Extensão **open source** (Chromium Manifest V3) para **Google Chrome** e **Microsoft Edge** focada em revisão ortográfica, gramatical e de pontuação diretamente em campos de texto da web, construída em **Vanilla TypeScript + Shadow DOM** com foco em cibersegurança e privacidade (_privacy by design_ / LGPD).
 
 ---
 
@@ -14,16 +14,16 @@ Extensão **open source** (Chromium Manifest V3) para **Google Chrome** e **Micr
 
 ## Instalação no Navegador
 
-> **Espaço reservado para o guia completo de instalação do usuário final** *(será detalhado conforme os artefatos de build e publicação nas lojas forem disponibilizados).*
+> **Espaço reservado para o guia completo de instalação do usuário final** _(será detalhado conforme os artefatos de build e publicação nas lojas forem disponibilizados)._
 
-### 1. Instalação via lojas oficiais *(em breve)*
+### 1. Instalação via lojas oficiais _(em breve)_
 
-- **Google Chrome:** link da *Chrome Web Store* (a definir)
-- **Microsoft Edge:** link do *Microsoft Edge Add-ons* (a definir)
+- **Google Chrome:** link da _Chrome Web Store_ (a definir)
+- **Microsoft Edge:** link do _Microsoft Edge Add-ons_ (a definir)
 
 ### 2. Instalação manual (Modo Desenvolvedor / Código Fonte)
 
-> *As instruções exatas de build (`npm install` / `npm run build`) e a pasta de saída serão preenchidas assim que a estrutura de código da aplicação for adicionada.*
+> _As instruções exatas de build (`npm install` / `npm run build`) e a pasta de saída serão preenchidas assim que a estrutura de código da aplicação for adicionada._
 
 1. Baixe ou clone este repositório:
    ```bash
@@ -33,8 +33,8 @@ Extensão **open source** (Chromium Manifest V3) para **Google Chrome** e **Micr
 3. Abra a página de extensões do seu navegador:
    - **Google Chrome:** acesse `chrome://extensions`
    - **Microsoft Edge:** acesse `edge://extensions`
-4. Ative a chave **Modo do desenvolvedor** (*Developer mode*).
-5. Clique em **Carregar sem compactação** (*Load unpacked*) e selecione a pasta de build da extensão.
+4. Ative a chave **Modo do desenvolvedor** (_Developer mode_).
+5. Clique em **Carregar sem compactação** (_Load unpacked_) e selecione a pasta de build da extensão.
 
 ---
 

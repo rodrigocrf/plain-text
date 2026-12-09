@@ -1,0 +1,42 @@
+{
+  "name": "plain-text",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Extensão Chromium Manifest V3 (Chrome e Edge) para revisão ortográfica, pontuação e concordância em pt-BR com foco em cibersegurança e privacidade (LGPD).",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "prepare:wxt": "wxt prepare",
+    "dev": "wxt",
+    "build": "wxt build",
+    "build:e2e": "wxt build --mode e2e",
+    "typecheck": "wxt prepare && tsc --noEmit",
+    "lint": "eslint . --max-warnings=0",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "audit:manifest": "node .agents/skills/extension-security-hardening/scripts/audit-manifest.mjs dist/chrome-mv3/manifest.json",
+    "audit:secrets": "node .agents/skills/testing-and-quality-gates/scripts/check-secrets-and-sinks.mjs .",
+    "audit:dist": "node .agents/skills/testing-and-quality-gates/scripts/check-secrets-and-sinks.mjs dist/chrome-mv3",
+    "audit:deps": "npm audit --audit-level=moderate",
+    "test:unit": "vitest run",
+    "test:e2e": "playwright test",
+    "ci:local": "npm run typecheck && npm run lint && npm run format:check && npm run audit:secrets && npm run test:unit && npm run build && npm run audit:manifest && npm run audit:dist && npm run audit:deps"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.65.2",
+    "@types/chrome": "0.3.10",
+    "@types/node": "26.6.11",
+    "eslint": "10.16.0",
+    "eslint-config-prettier": "10.2.0",
+    "happy-dom": "21.0.4",
+    "prettier": "3.10.2",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.75.0",
+    "vite": "8.4.2",
+    "vitest": "5.1.2",
+    "wxt": "0.21.5"
+  }
+}

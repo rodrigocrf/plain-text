@@ -1,0 +1,74 @@
+# ADR-0003: Estratégia de Substituição de Texto, Preservação de Undo e Compatibilidade com Editores
+
+- **Data:** 2026-12-09
+- **Status:** Aceito (matriz de validação em sites reais será atualizada na Fase 4/6)
+
+## Contexto
+
+A extensão precisa substituir o texto corrigido (campo completo ou seleção parcial) em `input`, `textarea` e `contenteditable` (incluindo SPAs em React/Vue/Angular e editores ricos), satisfazendo simultaneamente:
+
+1. Preservação do `Ctrl+Z` / `Cmd+Z` nativo do navegador.
+2. Compatibilidade com componentes controlados de frameworks (que ignoram mutações diretas de `.value` sem setter nativo + eventos `input`/`change`).
+3. Preservação de quebras de linha, espaços, formatação inline (`<b>`, `<i>`, `<a>`) e posição aproximada do cursor.
+4. Proibição absoluta de `innerHTML`/`outerHTML` (prevenção de XSS e preservação de listeners internos dos editores).
+5. Proteção contra edição concorrente durante chamadas assíncronas e exclusão de editores canvas (ex.: Google Docs) e editores de código.
+
+## Decisão
+
+### 1. Estratégia para `<input>` e `<textarea>`
+
+1. **Caminho preferencial (preserva `Ctrl+Z` nativo e dispara `input` em React/Vue):**
+   - Garantir foco no elemento alvo e selecionar exatamente o intervalo alvo (`selectionStart..selectionEnd` para seleção parcial, ou `0..value.length` para texto completo).
+   - Executar `document.execCommand('insertText', false, correctedText)`. No Chromium (Chrome e Edge), essa operação registra o passo na pilha nativa de undo e dispara eventos nativos reconhecidos por React, Vue e Angular.
+   - Verificar imediatamente se o valor do campo corresponde ao resultado esperado.
+2. **Fallback controlado (quando `execCommand` retorna `false` ou não aplica o valor):**
+   - Invocar o setter nativo do protótipo correspondente (`HTMLInputElement.prototype` ou `HTMLTextAreaElement.prototype` via `Object.getOwnPropertyDescriptor(..., 'value')?.set`), aplicando a substituição no intervalo alvo.
+   - Disparar `new InputEvent('input', { bubbles: true, cancelable: false, inputType: 'insertReplacementText', data: correctedText })` seguido de `new Event('change', { bubbles: true })`.
+3. **Preservação do cursor:**
+   - Para seleção parcial: posicionar cursor ao final do trecho substituído (`rangeStart + correctedText.length`).
+   - Para texto completo: mapear deslocamento relativo clamped em `[0, correctedText.length]` e restaurar com `setSelectionRange`.
+
+### 2. Estratégia para `contenteditable` e editores ricos
+
+1. **Nunca usar `innerHTML` ou `outerHTML`.**
+2. **Seleção parcial ativa dentro do campo:**
+   - Restaurar o `Range` salvo no snapshot (após confirmar ausência de edição concorrente) e aplicar via `document.execCommand('insertText', false, correctedText)`. Editores como ProseMirror, Lexical, Quill e Gmail interceptam o evento `beforeinput` (`insertText`) gerado pelo Chromium e atualizam estado interno + histórico de undo de forma consistente.
+3. **Revisão de campo inteiro em `contenteditable`:**
+   - Se o campo contiver apenas texto simples/quebras de linha (sem elementos inline ricos), selecionar o conteúdo do elemento com `Range.selectNodeContents(el)` e aplicar via `execCommand('insertText', false, correctedText)`.
+   - Se o campo contiver formatação mista (`<b>`, `<i>`, `<a>`, `<p>`), percorrer nós de texto elegíveis com `TreeWalker` (`NodeFilter.SHOW_TEXT`), ignorando descendentes de `<code>`, `<pre>` e `contenteditable="false"`, agrupando segmentos por bloco/parágrafo e aplicando alterações pontuais via `Range` + `execCommand('insertText')` para preservar negrito, itálico e links ao redor.
+4. **Verificação pós-aplicação:**
+   - Conferir se o texto no DOM refletiu a atualização. Se o editor bloquear a mutação programática, reportar `APPLY_FAILED` de forma segura sem corromper o conteúdo.
+
+### 3. Desfazer da Extensão e Controle de Concorrência
+
+- **Snapshot antes da requisição:** armazena texto completo, trecho selecionado, offsets/assinatura do conteúdo e timestamp. Antes de aplicar a resposta, compara novamente com o estado atual do campo; qualquer divergência cancela a substituição e retorna `CONCURRENT_EDIT_CONFLICT`.
+- **Botão "Desfazer" temporário:** além do `Ctrl+Z` nativo, mantém o último snapshot por elemento em `WeakMap<HTMLElement, UndoEntry>` (exclusivamente em RAM da aba; nunca em `chrome.storage`), restaurando o texto original via o mesmo mecanismo seguro de inserção quando o usuário clica em "Desfazer".
+
+### 4. Editores explicitamente não suportados (bloqueados antes de exibir o ícone)
+
+- **Editores baseados em canvas:** Google Docs (`.kix-appview-editor`, `.docs-texteventtarget-iframe`), elementos `<canvas>` e containers conhecidos de renderização canvas.
+- **Editores de código:** `.cm-editor` (CodeMirror), `.monaco-editor` (Monaco), `.ace_editor` (Ace) e qualquer elemento com `spellcheck="false"`.
+
+### 5. Matriz de Validação de Compatibilidade
+
+| Alvo / Site                                  | Tipo de Editor                         | Estratégia Esperada                                                        | Status de Validação                    |
+| -------------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------- |
+| Formulários HTML simples (`playground.html`) | `input`, `textarea`, `contenteditable` | `execCommand('insertText')` + fallback setter nativo                       | Pendente (Fase 4/6 — E2E Playwright)   |
+| SPA controlado (React/Vue em fixture local)  | `input` / `textarea` controlado        | `execCommand('insertText')` + fallback prototype setter + `input`/`change` | Pendente (Fase 4/6 — E2E Playwright)   |
+| Gmail (composição de e-mail)                 | `contenteditable` rico                 | `Range` + `execCommand('insertText')` por bloco                            | Pendente (validação manual pós-Fase 4) |
+| LinkedIn (postagens/mensagens)               | `contenteditable` (Quill/ProseMirror)  | `Range` + `execCommand('insertText')`                                      | Pendente (validação manual pós-Fase 4) |
+| X (compositor de post)                       | `contenteditable` (Draft.js)           | `Range` + `execCommand('insertText')` + verificação pós-aplicação          | Pendente (validação manual pós-Fase 4) |
+| WhatsApp Web                                 | `contenteditable` (Lexical)            | `Range` + `execCommand('insertText')`                                      | Pendente (validação manual pós-Fase 4) |
+| Notion                                       | `contenteditable` por blocos           | `Range` + `execCommand('insertText')` por bloco                            | Pendente (validação manual pós-Fase 4) |
+| Google Docs                                  | Canvas (`.kix-appview-editor`)         | Bloqueado explicitamente (não exibir ícone)                                | Pendente (Fase 2/4/6)                  |
+
+## Alternativas consideradas
+
+- **Opção A — Apenas setter nativo do protótipo em `input`/`textarea`:** garante atualização do estado React, mas limpa/contorna a pilha nativa de `Ctrl+Z` no Chromium.
+- **Opção B — Mutação direta de `textContent` em `contenteditable`:** simples, porém destrói formatação inline (`<b>`, `<a>`), quebra editores baseados em modelo interno (Lexical/ProseMirror/Draft.js) e elimina `Ctrl+Z` nativo.
+
+## Consequências (Segurança, Manutenção e UX)
+
+- **Positivas:** `Ctrl+Z` nativo preservado na maioria dos editores, compatibilidade com React/Vue via fallback nativo, zero uso de `innerHTML` e proteção contra sobrescrita de edições concorrentes.
+- **Negativas / Riscos aceitos:** `document.execCommand('insertText')` é marcado como legado na especificação web, embora continue sendo o mecanismo mais confiável no Chromium para manter a pilha de undo e interoperar com editores ricos; editores customizados (ex.: Draft.js no X) podem ainda rejeitar mutações em cenários específicos.
+- **Mitigações:** Verificação pós-aplicação obrigatória, fallback documentado, botão "Desfazer" temporário em `WeakMap` e cobertura E2E em Playwright antes de release.
