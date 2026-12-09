@@ -77,6 +77,26 @@ function getChromeLocalStorage(): chrome.storage.LocalStorageArea | null {
   return chrome.storage.local;
 }
 
+function getChromeStorageOnChanged(): typeof chrome.storage.onChanged | null {
+  const maybeChrome: unknown = Reflect.get(globalThis, 'chrome');
+  if (typeof maybeChrome !== 'object' || maybeChrome === null) {
+    return null;
+  }
+  const maybeStorage: unknown = Reflect.get(maybeChrome, 'storage');
+  if (typeof maybeStorage !== 'object' || maybeStorage === null) {
+    return null;
+  }
+  const maybeChanged: unknown = Reflect.get(maybeStorage, 'onChanged');
+  if (
+    typeof maybeChanged !== 'object' ||
+    maybeChanged === null ||
+    typeof Reflect.get(maybeChanged, 'addListener') !== 'function'
+  ) {
+    return null;
+  }
+  return chrome.storage.onChanged;
+}
+
 function createChromeOnboardingStorage(): OnboardingStorage {
   return {
     async hasSeenTooltip(): Promise<boolean> {
@@ -252,11 +272,24 @@ class FieldUiController {
     this.doc.addEventListener('input', this.handleUserInput, true);
     this.win.addEventListener('scroll', this.handleViewportChange, true);
     this.win.addEventListener('resize', this.handleViewportChange, { passive: true });
+    getChromeStorageOnChanged()?.addListener(this.handleStorageChanged);
 
     return () => {
       this.destroy();
     };
   }
+
+  private readonly handleStorageChanged = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName: string
+  ): void => {
+    if (areaName !== 'local') {
+      return;
+    }
+    if ('plainTextSettings' in changes || ONBOARDING_STORAGE_KEY in changes) {
+      void this.loadOnboardingState();
+    }
+  };
 
   private async loadOnboardingState(): Promise<void> {
     try {
@@ -462,6 +495,7 @@ class FieldUiController {
     this.doc.removeEventListener('input', this.handleUserInput, true);
     this.win.removeEventListener('scroll', this.handleViewportChange, true);
     this.win.removeEventListener('resize', this.handleViewportChange);
+    getChromeStorageOnChanged()?.removeListener(this.handleStorageChanged);
     this.shadowHost.destroy();
   }
 }

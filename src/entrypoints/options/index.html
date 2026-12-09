@@ -4,13 +4,226 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="manifest.open_in_tab" content="true" />
-    <title>Plain Text — Configurações</title>
+    <title>Plain Text — Configurações e Privacidade</title>
     <link rel="stylesheet" href="../../options/styles.css" />
   </head>
   <body>
-    <main>
-      <h1>Plain Text — Revisor PT-BR</h1>
-      <p id="options-status" class="status-note">Carregando configurações...</p>
+    <main class="page">
+      <header class="page-header">
+        <h1>Plain Text — Revisor PT-BR</h1>
+        <p class="subtitle">
+          Revisão ortográfica, de pontuação e de concordância sob demanda, com foco em segurança e
+          privacidade (LGPD).
+        </p>
+      </header>
+
+      <div id="global-status" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+      <section class="card" aria-labelledby="heading-provider">
+        <h2 id="heading-provider">1. Provedor de IA e Idioma</h2>
+
+        <fieldset class="provider-group">
+          <legend>Provedor principal de revisão</legend>
+
+          <label class="radio-option">
+            <input type="radio" name="active-provider" value="gemini" id="provider-gemini" />
+            <span>
+              <strong>Gemini API (Free Tier — chave própria / BYOK)</strong>
+              <small
+                >Modelo <code>gemini-2.5-flash</code> via Google AI Studio. Melhor qualidade em
+                pt-BR.</small
+              >
+            </span>
+          </label>
+
+          <label class="radio-option">
+            <input
+              type="radio"
+              name="active-provider"
+              value="languagetool"
+              id="provider-languagetool"
+            />
+            <span>
+              <strong>LanguageTool (API pública gratuita — sem chave)</strong>
+              <small
+                >Correção determinística em pt-BR (limite público: 20 req/min e 20.000
+                chars/req).</small
+              >
+            </span>
+          </label>
+
+          <label class="radio-option radio-option--disabled">
+            <input
+              type="radio"
+              name="active-provider"
+              value="chrome-builtin"
+              id="provider-chrome-builtin"
+              disabled
+            />
+            <span>
+              <strong>IA Embutida do Chrome (Proofreader / Gemini Nano)</strong>
+              <span class="badge">Inativo no MVP</span>
+              <small>
+                Preparado na arquitetura (stub), porém desativado no MVP por requisitos elevados de
+                hardware e suporte experimental entre Chrome e Edge.
+              </small>
+            </span>
+          </label>
+        </fieldset>
+
+        <label class="checkbox-option">
+          <input type="checkbox" id="fallback-languagetool" />
+          <span>
+            Usar <strong>LanguageTool</strong> como fallback automático se o provedor principal
+            estiver indisponível (requer consentimento aceito para o LanguageTool abaixo).
+          </span>
+        </label>
+
+        <div class="field-row">
+          <label for="language-select">Idioma de revisão</label>
+          <select id="language-select" disabled>
+            <option value="pt-BR" selected>Português do Brasil (pt-BR)</option>
+          </select>
+          <small class="hint">Outros idiomas estão planejados para versões futuras.</small>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="heading-apikey">
+        <h2 id="heading-apikey">2. Chave de API — Gemini (BYOK)</h2>
+        <p class="muted">
+          Sua chave fica armazenada apenas localmente neste navegador
+          (<code>chrome.storage.local</code>), nunca é sincronizada na nuvem e é lida somente pelo
+          Service Worker. Crie uma chave gratuita no
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+            Google AI Studio
+          </a>
+          .
+        </p>
+
+        <p class="key-status">Status: <strong id="gemini-key-status">Verificando...</strong></p>
+
+        <form id="gemini-key-form" class="inline-form">
+          <label class="sr-only" for="gemini-api-key">Chave da API do Gemini</label>
+          <input
+            type="password"
+            id="gemini-api-key"
+            placeholder="Cole sua chave da API do Gemini"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="submit" class="btn btn-primary" id="save-key-btn">Salvar chave</button>
+          <button type="button" class="btn" id="test-connection-btn">Testar conexão</button>
+          <button type="button" class="btn btn-danger" id="remove-key-btn">Remover chave</button>
+        </form>
+      </section>
+
+      <section class="card" aria-labelledby="heading-privacy">
+        <h2 id="heading-privacy">3. Privacidade e Consentimento Explícito (LGPD)</h2>
+        <p class="muted">
+          <strong>Zero telemetria:</strong> a extensão não envia texto automaticamente ao digitar,
+          não grava histórico de mensagens e bloqueia campos sensíveis (senhas, cartões, OTP, CPF e
+          e-mail). O texto só é enviado após duplo clique explícito no ícone e somente para o
+          provedor que você autorizar abaixo.
+        </p>
+
+        <article class="consent-box">
+          <div class="consent-header">
+            <h3>Gemini API — Google (Free Tier / Unpaid Services)</h3>
+            <span id="consent-status-gemini" class="pill pill--pending">Pendente</span>
+          </div>
+          <div class="warning-callout">
+            <strong>Aviso importante de privacidade (camada gratuita):</strong> nos termos de
+            <em>Unpaid Services</em> da Gemini API, o Google informa que os textos enviados e as
+            respostas geradas podem ser usados para melhorar produtos e modelos e revisados por
+            humanos. Não envie informações confidenciais ou dados pessoais sensíveis na camada
+            gratuita.
+          </div>
+          <p class="consent-links">
+            Finalidade exclusiva: revisão ortográfica, pontuação e concordância em tempo real.
+            Consulte os
+            <a
+              href="https://ai.google.dev/gemini-api/terms"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Termos da Gemini API
+            </a>
+            , a
+            <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer">
+              Política de Privacidade do Google
+            </a>
+            e a
+            <a
+              href="https://github.com/rodrigocrf/plain-text"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              documentação do Plain Text
+            </a>
+            .
+          </p>
+          <div class="consent-actions">
+            <button type="button" class="btn btn-primary" id="accept-consent-gemini">
+              Aceitar consentimento (Gemini)
+            </button>
+            <button type="button" class="btn btn-danger" id="revoke-consent-gemini">
+              Revogar consentimento
+            </button>
+          </div>
+        </article>
+
+        <article class="consent-box">
+          <div class="consent-header">
+            <h3>LanguageTool — API Pública Gratuita</h3>
+            <span id="consent-status-languagetool" class="pill pill--pending">Pendente</span>
+          </div>
+          <p class="consent-links">
+            O texto selecionado é enviado via HTTPS para a API pública do
+            <a href="https://languagetool.org" target="_blank" rel="noopener">LanguageTool</a>
+            exclusivamente para verificação gramatical e ortográfica (limites públicos: 20 req/min e
+            20.000 caracteres/req). Consulte a
+            <a
+              href="https://languagetool.org/legal/privacy"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Política de Privacidade do LanguageTool
+            </a>
+            .
+          </p>
+          <div class="consent-actions">
+            <button type="button" class="btn btn-primary" id="accept-consent-languagetool">
+              Aceitar consentimento (LanguageTool)
+            </button>
+            <button type="button" class="btn btn-danger" id="revoke-consent-languagetool">
+              Revogar consentimento
+            </button>
+          </div>
+        </article>
+      </section>
+
+      <section class="card" aria-labelledby="heading-domains">
+        <h2 id="heading-domains">4. Sites Desativados</h2>
+        <p class="muted">
+          A extensão nunca exibirá o ícone nem processará textos nos domínios listados abaixo
+          (incluindo subdomínios).
+        </p>
+
+        <form id="disabled-domain-form" class="inline-form">
+          <label class="sr-only" for="disabled-domain-input">Domínio a desativar</label>
+          <input
+            type="text"
+            id="disabled-domain-input"
+            placeholder="Ex.: banco.exemplo.com.br"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="submit" class="btn btn-primary" id="add-domain-btn">Adicionar site</button>
+        </form>
+
+        <ul id="disabled-domains-list" class="domain-list"></ul>
+        <p id="disabled-domains-empty" class="muted">Nenhum site desativado configurado.</p>
+      </section>
     </main>
     <script type="module" src="./main.ts"></script>
   </body>
