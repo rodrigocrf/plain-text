@@ -22,6 +22,7 @@
     "audit:deps": "npm audit --audit-level=moderate",
     "test:unit": "vitest run",
     "test:e2e": "npm run build:e2e && playwright test",
+    "package:zip": "npm run build && npm run audit:manifest && npm run audit:dist && node scripts/package-zip.mjs",
     "ci:local": "npm run typecheck && npm run lint && npm run format:check && npm run audit:secrets && npm run test:unit && npm run build && npm run audit:manifest && npm run audit:dist && npm run audit:deps"
   },
   "devDependencies": {
