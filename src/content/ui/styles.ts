@@ -72,6 +72,71 @@ export const SHADOW_STYLES = `
   display: block;
 }
 
+.pt-trigger-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pt-trigger-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  border: 1.5px solid #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.pt-trigger-badge[hidden] {
+  display: none;
+}
+
+.pt-highlight-layer,
+.pt-underline-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.pt-highlight-layer {
+  opacity: 1;
+  transition: opacity 450ms ease;
+}
+
+.pt-highlight-layer[data-fading='true'] {
+  opacity: 0;
+}
+
+.pt-correction-mark {
+  position: fixed;
+  border-radius: 3px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.pt-underline-svg {
+  position: fixed;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.pt-mirror {
+  position: fixed;
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: -1;
+}
+
 .pt-spin {
   animation: pt-rotate 850ms linear infinite;
 }

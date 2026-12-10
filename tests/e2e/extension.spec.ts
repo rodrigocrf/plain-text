@@ -382,4 +382,154 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     }
     expect(networkCalls).toBe(callsBeforeSensitive);
   });
+
+  test('posiciona o ícone sem cobrir texto, sublinha erros ortográficos offline em tempo real e adapta cor para daltonismo', async ({
+    context,
+    extensionId,
+    fixtureUrl,
+  }) => {
+    let externalNetworkCalls = 0;
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      externalNetworkCalls += 1;
+      await route.abort();
+    });
+
+    const page = await context.newPage();
+    await page.goto(fixtureUrl);
+
+    const trigger = getShadowTrigger(page);
+    const underlineLayer = page.locator('plain-text-host >> [data-plain-text-underlines="true"]');
+    const badge = page.locator('plain-text-host >> [data-plain-text-badge="true"]');
+
+    // 1. Foca editor Lexical com erros ortográficos reais -> sublinha 100% offline sem consentimento/rede
+    const lexical = page.locator('#lexical-editable');
+    await lexical.click();
+    await expect(trigger).toBeVisible();
+
+    await expect(badge).toBeVisible({ timeout: 10_000 });
+    await expect(underlineLayer).toHaveAttribute('data-color-profile', 'default');
+
+    const firstUnderline = underlineLayer.locator('svg.pt-underline-svg').first();
+    await expect(firstUnderline).toBeVisible();
+    await expect(firstUnderline).toHaveAttribute('data-underline-color', '#ef4444');
+    await expect(firstUnderline).toHaveAttribute('data-underline-pattern', 'solid');
+    await expect(firstUnderline.locator('rect')).toHaveCount(1);
+    await expect(firstUnderline.locator('path')).toHaveCount(0);
+    expect(externalNetworkCalls).toBe(0);
+
+    // Verifica que o ícone está estritamente FORA da área do campo de texto (nunca cobrindo texto)
+    const lexicalBox = await lexical.boundingBox();
+    const triggerBox = await trigger.boundingBox();
+    expect(lexicalBox).not.toBeNull();
+    expect(triggerBox).not.toBeNull();
+    if (lexicalBox && triggerBox) {
+      const aboveField = triggerBox.y + triggerBox.height <= lexicalBox.y;
+      const belowField = triggerBox.y >= lexicalBox.y + lexicalBox.height;
+      expect(aboveField || belowField).toBe(true);
+    }
+
+    // 2. Expande textarea multilinha e confirma que o ícone acompanha e continua sem cobrir texto
+    const textarea = page.locator('#plain-textarea');
+    await textarea.click();
+    await textarea.fill('Linha 1 com corrije\nLinha 2\nLinha 3\nLinha 4 com obijetivu');
+    await expect(underlineLayer.locator('svg.pt-underline-svg').first()).toBeVisible();
+    const textareaBox = await textarea.boundingBox();
+    const triggerTextareaBox = await trigger.boundingBox();
+    if (textareaBox && triggerTextareaBox) {
+      const aboveField = triggerTextareaBox.y + triggerTextareaBox.height <= textareaBox.y;
+      const belowField = triggerTextareaBox.y >= textareaBox.y + textareaBox.height;
+      expect(aboveField || belowField).toBe(true);
+    }
+
+    // 3. Altera modo de daltonismo na página de opções e verifica atualização imediata na aba aberta
+    const optionsPage = await context.newPage();
+    await optionsPage.goto(`chrome-extension://${extensionId}/options.html`);
+    await optionsPage.locator('#color-vision-select').selectOption('protanopia');
+    await expect(optionsPage.locator('#underline-preview-word-1')).toHaveAttribute(
+      'data-color-profile',
+      'protanopia'
+    );
+    await expect(optionsPage.locator('#highlight-preview-word-1')).toHaveAttribute(
+      'data-color-profile',
+      'protanopia'
+    );
+
+    await page.bringToFront();
+    await expect(underlineLayer).toHaveAttribute('data-color-profile', 'protanopia');
+    await expect(underlineLayer.locator('svg.pt-underline-svg').first()).toHaveAttribute(
+      'data-underline-color',
+      '#3b82f6'
+    );
+
+    await optionsPage.bringToFront();
+    await optionsPage.locator('#color-vision-select').selectOption('achromatopsia');
+    await page.bringToFront();
+    await expect(underlineLayer).toHaveAttribute('data-color-profile', 'achromatopsia');
+    const achromatSvg = underlineLayer.locator('svg.pt-underline-svg').first();
+    await expect(achromatSvg).toBeVisible();
+    await expect(achromatSvg).toHaveAttribute('data-underline-color', '#111827');
+    await expect(achromatSvg.locator('line').first()).toHaveAttribute('stroke-dasharray', '6 3');
+    expect(externalNetworkCalls).toBe(0);
+  });
+
+  test('sublinha concordância, vírgula, acento e ortografia 100% offline ao digitar e aplica marca-texto daltônico após duplo clique', async ({
+    context,
+    extensionId,
+    fixtureUrl,
+  }) => {
+    let generateCalls = 0;
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      const url = route.request().url();
+      if (url.endsWith('/v1beta/models')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      generateCalls += 1;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: buildGeminiSuccessResponse('Testando essa joça, nós vamos todos amanhã juntos.'),
+      });
+    });
+
+    await configureExtensionViaOptionsPage(context, extensionId);
+
+    // Seleciona perfil protanopia (azul para sublinhado reto / âmbar para marca-texto)
+    const optionsPage = await context.newPage();
+    await optionsPage.goto(`chrome-extension://${extensionId}/options.html`);
+    await optionsPage.locator('#color-vision-select').selectOption('protanopia');
+
+    const page = await context.newPage();
+    await page.goto(fixtureUrl);
+
+    const textarea = page.locator('#plain-textarea');
+    const trigger = getShadowTrigger(page);
+    const underlineLayer = page.locator('plain-text-host >> [data-plain-text-underlines="true"]');
+    const highlightLayer = page.locator('plain-text-host >> [data-plain-text-highlights="true"]');
+    const badge = page.locator('plain-text-host >> [data-plain-text-badge="true"]');
+
+    await textarea.click();
+    await textarea.fill('testando essa josa nos vai tudo amanha junto.');
+
+    // Motor offline sublinha 4 erros (testando, josa, nos vai, amanha) com ZERO chamadas de rede
+    await expect(underlineLayer).toHaveAttribute('data-issue-count', '4', { timeout: 6_000 });
+    await expect(badge).toHaveText('4');
+    expect(generateCalls).toBe(0);
+
+    // Duplo clique aciona IA uma única vez e aplica marca-texto âmbar (protanopia) nos trechos corrigidos
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(textarea).toHaveValue('Testando essa joça, nós vamos todos amanhã juntos.');
+    expect(generateCalls).toBe(1);
+
+    await expect(highlightLayer).toHaveAttribute('data-color-profile', 'protanopia');
+    const firstMark = highlightLayer.locator('.pt-correction-mark').first();
+    await expect(firstMark).toBeVisible();
+    await expect(firstMark).toHaveAttribute('data-highlight-border', '#d97706');
+  });
 });

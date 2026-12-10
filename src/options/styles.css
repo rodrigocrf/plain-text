@@ -347,6 +347,47 @@ body {
   border-radius: 8px;
 }
 
+.checkbox-option small {
+  display: block;
+  margin-top: 2px;
+}
+
+.preview-box {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.preview-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.preview-sentence {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.preview-word {
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+  font-weight: 500;
+}
+
+.preview-highlight {
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-weight: 500;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

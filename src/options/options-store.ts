@@ -1,4 +1,9 @@
-import { LGPD_CONSENT_VERSION, PROTOCOL_VERSION, type ProviderId } from '@/shared/constants';
+import {
+  LGPD_CONSENT_VERSION,
+  PROTOCOL_VERSION,
+  type ColorVisionProfile,
+  type ProviderId,
+} from '@/shared/constants';
 import type { TestProviderConnectionRequest } from '@/shared/messages';
 import {
   DEFAULT_EXTENSION_SETTINGS,
@@ -38,6 +43,20 @@ export function withActiveProvider(
     return settings;
   }
   return { ...settings, activeProvider: providerId };
+}
+
+export function withRealtimeSpellcheck(
+  settings: ExtensionSettings,
+  enabled: boolean
+): ExtensionSettings {
+  return { ...settings, realtimeSpellcheckEnabled: enabled };
+}
+
+export function withColorVisionProfile(
+  settings: ExtensionSettings,
+  profile: ColorVisionProfile
+): ExtensionSettings {
+  return { ...settings, colorVisionProfile: profile };
 }
 
 export function withGrantedConsent(

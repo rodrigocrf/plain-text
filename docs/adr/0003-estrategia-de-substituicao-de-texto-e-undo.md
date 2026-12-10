@@ -44,12 +44,17 @@ A extensão precisa substituir o texto corrigido (campo completo ou seleção pa
 - **Snapshot antes da requisição:** armazena texto completo, trecho selecionado, offsets/assinatura do conteúdo e timestamp. Antes de aplicar a resposta, compara novamente com o estado atual do campo; qualquer divergência cancela a substituição e retorna `CONCURRENT_EDIT_CONFLICT`.
 - **Botão "Desfazer" temporário:** além do `Ctrl+Z` nativo, mantém o último snapshot por elemento em `WeakMap<HTMLElement, UndoEntry>` (exclusivamente em RAM da aba; nunca em `chrome.storage`), restaurando o texto original via o mesmo mecanismo seguro de inserção quando o usuário clica em "Desfazer".
 
-### 4. Editores explicitamente não suportados (bloqueados antes de exibir o ícone)
+### 4. Posicionamento Externo do Ícone e Sublinhado em Tempo Real (Shadow DOM)
+
+- **Exceção documentada à diretriz de canto interno (`text-field-integration` §2):** testes reais no WhatsApp Web comprovaram que posicionar o ícone no canto direito _interno_ de campos expansíveis (sem mutar `padding-right` do site) sobrepõe palavras na primeira linha do texto. Por isso, `computeTriggerCoords` fixa o ícone **estritamente fora da caixa de texto** (logo acima da borda superior direita, `rect.top - 30px`, invertendo para logo abaixo `rect.bottom + 6px` apenas quando o campo está colado no topo da tela), atualizando em tempo real via `ResizeObserver`, `input`, `scroll` e `resize` — sem alterar qualquer estilo do site.
+- **Sublinhado reto em tempo real e marca-texto temporário de correções sem mutar o DOM do site:** `UnderlineOverlay` desenha no Shadow DOM `closed` (`pointer-events: none`, zero `innerHTML`) tanto **sublinhados retos** (`<rect>` sólido ou `<line>` tracejada de alto contraste em acromatopsia, sem ondulação) quanto **marcações temporárias estilo marca-texto** (~4,5s com fade-out suave) exatamente sobre os trechos corrigidos após a aplicação (`computeCorrectedSpansFromDiff`), usando `Range.getClientRects()` em `contenteditable` e um elemento espelho efêmero no Shadow DOM para `<input>`/`<textarea>`. Cada um dos 5 perfis de daltonismo (`default`, `protanopia`, `deuteranopia`, `tritanopia`, `achromatopsia`) utiliza um par de tonalidades cientificamente distinguíveis entre si (erro vs. correção) e atualiza instantaneamente via `chrome.storage.onChanged`.
+
+### 5. Editores explicitamente não suportados (bloqueados antes de exibir o ícone)
 
 - **Editores baseados em canvas:** Google Docs (`.kix-appview-editor`, `.docs-texteventtarget-iframe`), elementos `<canvas>` e containers conhecidos de renderização canvas.
 - **Editores de código:** `.cm-editor` (CodeMirror), `.monaco-editor` (Monaco), `.ace_editor` (Ace) e qualquer elemento com `spellcheck="false"`.
 
-### 5. Matriz de Validação de Compatibilidade
+### 6. Matriz de Validação de Compatibilidade
 
 | Alvo / Site                                  | Tipo de Editor                         | Estratégia Aplicada                                                                       | Status de Validação                                                                     |
 | -------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |

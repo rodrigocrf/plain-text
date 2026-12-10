@@ -7,8 +7,14 @@ import {
   type RevisionErrorCode,
 } from '@/core/errors/app-error';
 import { PROTOCOL_VERSION, SUPPORTED_LANGUAGE, type ProviderId } from '@/shared/constants';
-import type { ContentRuntimeRequest } from '@/shared/messages';
-import { isPlainRecord, isProviderId, type PublicConfig } from '@/shared/storage-schema';
+import type { ContentRuntimeRequest, SpellcheckWordSpan } from '@/shared/messages';
+import {
+  DEFAULT_EXTENSION_SETTINGS,
+  isColorVisionProfile,
+  isPlainRecord,
+  isProviderId,
+  type PublicConfig,
+} from '@/shared/storage-schema';
 
 export interface RevisionSuccessData {
   readonly correctedText: string;
@@ -104,6 +110,10 @@ export async function requestMarkOnboardingSeen(): Promise<boolean> {
   }
 }
 
+function readBooleanOrDefault(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
 function parsePublicConfig(raw: unknown): PublicConfig | null {
   if (!isPlainRecord(raw) || raw['ok'] !== true || !isPlainRecord(raw['config'])) {
     return null;
@@ -117,12 +127,58 @@ function parsePublicConfig(raw: unknown): PublicConfig | null {
   ) {
     return null;
   }
+  const colorVisionProfile = isColorVisionProfile(cfg['colorVisionProfile'])
+    ? cfg['colorVisionProfile']
+    : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile;
+
   return {
     activeProvider: cfg['activeProvider'],
     hasConsentForActiveProvider: cfg['hasConsentForActiveProvider'],
     isDomainDisabled: cfg['isDomainDisabled'],
     hasSeenOnboardingTooltip: cfg['hasSeenOnboardingTooltip'],
+    realtimeSpellcheckEnabled: readBooleanOrDefault(
+      cfg['realtimeSpellcheckEnabled'],
+      DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled
+    ),
+    colorVisionProfile,
   };
+}
+
+function parseSpellcheckSpans(raw: unknown): readonly SpellcheckWordSpan[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const spans: SpellcheckWordSpan[] = [];
+  for (const item of raw) {
+    if (
+      isPlainRecord(item) &&
+      typeof item['start'] === 'number' &&
+      typeof item['end'] === 'number' &&
+      item['start'] >= 0 &&
+      item['end'] > item['start']
+    ) {
+      spans.push({ start: item['start'], end: item['end'] });
+    }
+  }
+  return spans;
+}
+
+export async function requestSpellcheck(text: string): Promise<readonly SpellcheckWordSpan[]> {
+  try {
+    const raw = await sendRuntimeRequest({
+      type: 'SPELLCHECK_TEXT',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+      text,
+      language: SUPPORTED_LANGUAGE,
+    });
+    if (isPlainRecord(raw) && raw['ok'] === true) {
+      return parseSpellcheckSpans(raw['issues']);
+    }
+    return [];
+  } catch {
+    return [];
+  }
 }
 
 export async function requestPublicConfig(): Promise<PublicConfig | null> {

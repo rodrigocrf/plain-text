@@ -23,7 +23,37 @@ import { isPlainRecord } from '@/shared/storage-schema';
 
 export const DEFAULT_GEMINI_MODEL_ID = 'gemini-flash-latest';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
-const GEMINI_TEMPERATURE = 0.1;
+const GEMINI_TEMPERATURE = 0;
+const MIN_OUTPUT_TOKENS = 256;
+const MAX_OUTPUT_TOKENS = 4096;
+const THINKING_ERROR_PATTERN = /thinking/i;
+
+const modelsRejectedThinkingConfig = new Set<string>();
+
+export type GeminiThinkingConfig =
+  { readonly thinkingLevel: 'minimal' } | { readonly thinkingBudget: 0 };
+
+export function resolveThinkingConfigForModel(modelId: string): GeminiThinkingConfig | undefined {
+  if (modelsRejectedThinkingConfig.has(modelId)) {
+    return undefined;
+  }
+  if (/^gemini-3\./i.test(modelId)) {
+    return { thinkingLevel: 'minimal' };
+  }
+  if (
+    /^gemini-2\.5-/i.test(modelId) ||
+    modelId === 'gemini-flash-latest' ||
+    modelId === 'gemini-flash-lite-latest'
+  ) {
+    return { thinkingBudget: 0 };
+  }
+  return undefined;
+}
+
+function computeMaxOutputTokens(inputLength: number): number {
+  const estimated = Math.ceil(inputLength * 1.6) + 128;
+  return Math.max(MIN_OUTPUT_TOKENS, Math.min(MAX_OUTPUT_TOKENS, estimated));
+}
 
 const PREFERRED_FLASH_MODELS: readonly string[] = [
   'gemini-3.5-flash-lite',
@@ -51,7 +81,12 @@ export interface GeminiProviderOptions {
   readonly maxRetries?: number;
 }
 
-function buildGeminiPayload(systemInstruction: string, userContent: string): string {
+function buildGeminiPayload(
+  systemInstruction: string,
+  userContent: string,
+  inputLength: number,
+  thinkingConfig?: GeminiThinkingConfig
+): string {
   return JSON.stringify({
     system_instruction: {
       parts: [{ text: systemInstruction }],
@@ -64,6 +99,8 @@ function buildGeminiPayload(systemInstruction: string, userContent: string): str
     ],
     generationConfig: {
       temperature: GEMINI_TEMPERATURE,
+      maxOutputTokens: computeMaxOutputTokens(inputLength),
+      ...(thinkingConfig ? { thinkingConfig } : {}),
       responseMimeType: 'application/json',
       responseSchema: {
         type: 'OBJECT',
@@ -351,14 +388,46 @@ export class GeminiProvider implements AIProvider {
     return ok(picked);
   }
 
+  private async executeGenerateWithFallback(
+    modelId: string,
+    prompt: { readonly system: string; readonly user: string },
+    inputLength: number,
+    requestId: string,
+    signal: AbortSignal
+  ): Promise<Result<HttpJsonResponse, RevisionError>> {
+    const thinkingConfig = resolveThinkingConfigForModel(modelId);
+    const payload = buildGeminiPayload(prompt.system, prompt.user, inputLength, thinkingConfig);
+    const first = await this.callGenerateContent(modelId, payload, requestId, signal);
+    if (!first.ok) {
+      return first;
+    }
+
+    if (
+      thinkingConfig &&
+      first.value.status === 400 &&
+      THINKING_ERROR_PATTERN.test(first.value.bodyText)
+    ) {
+      modelsRejectedThinkingConfig.add(modelId);
+      const fallbackPayload = buildGeminiPayload(prompt.system, prompt.user, inputLength);
+      return this.callGenerateContent(modelId, fallbackPayload, `${requestId}_nt`, signal);
+    }
+
+    return first;
+  }
+
   public async revise(
     input: RevisionInput,
     signal: AbortSignal
   ): Promise<Result<RevisionOutput, RevisionError>> {
     const prompt = buildProofreadMessages(input.text, input.language);
-    const payload = buildGeminiPayload(prompt.system, prompt.user);
 
-    let httpResult = await this.callGenerateContent(this.modelId, payload, input.requestId, signal);
+    let httpResult = await this.executeGenerateWithFallback(
+      this.modelId,
+      prompt,
+      input.text.length,
+      input.requestId,
+      signal
+    );
     if (!httpResult.ok) {
       return httpResult;
     }
@@ -368,9 +437,10 @@ export class GeminiProvider implements AIProvider {
       if (!discovered.ok) {
         return discovered;
       }
-      httpResult = await this.callGenerateContent(
+      httpResult = await this.executeGenerateWithFallback(
         discovered.value,
-        payload,
+        prompt,
+        input.text.length,
         input.requestId,
         signal
       );

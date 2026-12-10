@@ -6,7 +6,9 @@ import {
 } from '@/background/message-router';
 import { InMemoryRateLimitStore, SlidingWindowRateLimiter } from '@/background/rate-limiter';
 import { RevisionService } from '@/background/revision-service';
+import { SpellcheckService } from '@/background/spellcheck-service';
 import { createInMemoryStorageService } from '@/background/storage-service';
+import { HunspellChecker } from '@/core/spellcheck/hunspell-checker';
 import { LGPD_CONSENT_VERSION, MAX_TEXT_LENGTH_CHARS, PROTOCOL_VERSION } from '@/shared/constants';
 import { parseContentRuntimeRequest } from '@/shared/messages';
 import {
@@ -139,6 +141,8 @@ describe('messages, message-router e revision-service', () => {
         hasConsentForActiveProvider: false,
         isDomainDisabled: true,
         hasSeenOnboardingTooltip: false,
+        realtimeSpellcheckEnabled: true,
+        colorVisionProfile: 'default',
       },
     });
   });
@@ -204,7 +208,7 @@ describe('messages, message-router e revision-service', () => {
         type: 'REVISE_TEXT',
         protocolVersion: PROTOCOL_VERSION,
         requestId: 'rev-2',
-        text: 'Ola mundo',
+        text: 'Outro texto diferente',
         language: 'pt-BR',
       },
       trustedContentSender(),
@@ -328,5 +332,158 @@ describe('messages, message-router e revision-service', () => {
       requestId: 't-opt',
       modelId: 'gemini-3.5-flash-lite',
     });
+  });
+
+  it('executa SPELLCHECK_TEXT 100% offline sem consentimento externo, respeita blocklist e bloqueia conteúdo sensível', async () => {
+    const miniChecker = new HunspellChecker('SET UTF-8\n', '2\nteste\nsistema\n');
+    const storage = createInMemoryStorageService(DEFAULT_EXTENSION_SETTINGS, null);
+    const spellcheckService = new SpellcheckService({
+      storage,
+      loadChecker: () => Promise.resolve(miniChecker),
+    });
+    const { deps } = createDeps(DEFAULT_EXTENSION_SETTINGS, null);
+    const routerDeps: MessageRouterDeps = { ...deps, storage, spellcheckService };
+
+    const res = await routeRuntimeMessage(
+      {
+        type: 'SPELLCHECK_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sc-1',
+        text: 'Teste corrije sistema',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      routerDeps
+    );
+    expect(res).toEqual({
+      ok: true,
+      requestId: 'sc-1',
+      issues: [{ start: 6, end: 13 }],
+    });
+
+    // Conteúdo com chave/cartão sensível não deve ser processado nem gerar spans
+    const fakeKeyToken = ['AIza', 'SyDemoKeyValue12345678901234567890'].join('');
+    const sensitiveRes = await routeRuntimeMessage(
+      {
+        type: 'SPELLCHECK_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sc-2',
+        text: `corrije ${fakeKeyToken}`,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      routerDeps
+    );
+    expect(sensitiveRes).toEqual({
+      ok: true,
+      requestId: 'sc-2',
+      issues: [],
+    });
+
+    // Desativado nas configurações -> lista vazia
+    await storage.saveSettings({
+      ...DEFAULT_EXTENSION_SETTINGS,
+      realtimeSpellcheckEnabled: false,
+    });
+    const disabledRes = await routeRuntimeMessage(
+      {
+        type: 'SPELLCHECK_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sc-3',
+        text: 'teste corrije',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      routerDeps
+    );
+    expect(disabledRes).toEqual({
+      ok: true,
+      requestId: 'sc-3',
+      issues: [],
+    });
+  });
+
+  it('reutiliza cache volátil em RAM e aplica coalescência single-flight em REVISE_TEXT concorrentes', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-10T12:00:00.000Z',
+        },
+      },
+    };
+
+    let resolveInFlight: ((res: Response) => void) | undefined;
+    const delayedFetch = vi.fn<typeof fetch>(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveInFlight = resolve;
+        })
+    );
+    const { deps } = createDeps(consentedSettings, 'demo-key', delayedFetch);
+    const text = 'nos vai chegar amanha';
+
+    const firstPromise = routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sf-1',
+        text,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    const secondPromise = routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sf-2',
+        text,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+
+    await vi.waitFor(() => {
+      expect(delayedFetch).toHaveBeenCalledTimes(1);
+    });
+    resolveInFlight?.(
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: '{"correctedText":"Nós vamos chegar amanhã."}' }],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    );
+
+    const [r1, r2] = await Promise.all([firstPromise, secondPromise]);
+    expect(delayedFetch).toHaveBeenCalledTimes(1);
+    expect(r1?.ok).toBe(true);
+    expect(r2?.ok).toBe(true);
+
+    // Chamada subsequente para o mesmo texto acerta o cache em RAM com 0 chamadas adicionais
+    const r3 = await routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sf-3',
+        text,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(delayedFetch).toHaveBeenCalledTimes(1);
+    expect(r3?.ok).toBe(true);
   });
 });

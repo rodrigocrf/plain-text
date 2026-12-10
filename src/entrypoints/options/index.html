@@ -157,8 +157,58 @@
         </article>
       </section>
 
+      <section class="card" aria-labelledby="heading-accessibility">
+        <h2 id="heading-accessibility">
+          4. Verificação em Tempo Real e Acessibilidade (Daltonismo)
+        </h2>
+        <p class="muted">
+          Verifica ortografia, concordância frequente, vírgulas estruturais, acentos comuns, espaços
+          extras e pontuação em português do Brasil 100% localmente no navegador (nenhum texto é
+          enviado à internet ao digitar). A revisão completa por IA acontece apenas no duplo clique.
+        </p>
+
+        <label class="checkbox-option">
+          <input type="checkbox" id="realtime-spellcheck-toggle" />
+          <span>
+            <strong>Ativar sublinhado em tempo real (100% offline)</strong>
+            <small class="hint">
+              Destaca erros com traço reto enquanto você digita e exibe a contagem no ícone, sem
+              consumir sua cota da Gemini API.
+            </small>
+          </span>
+        </label>
+
+        <div class="field-row">
+          <label for="color-vision-select">Cores para daltonismo (sublinhado e marca-texto)</label>
+          <select id="color-vision-select">
+            <option value="default">Padrão (vermelho / marca-texto verde)</option>
+            <option value="protanopia">Protanopia (azul / marca-texto âmbar)</option>
+            <option value="deuteranopia">Deuteranopia (azul ciano / marca-texto laranja)</option>
+            <option value="tritanopia">Tritanopia (magenta / marca-texto turquesa)</option>
+            <option value="achromatopsia">
+              Acromatopsia / Alto contraste (tracejado / contorno sólido)
+            </option>
+          </select>
+          <small id="color-vision-description" class="hint"></small>
+        </div>
+
+        <div class="preview-box" aria-live="polite">
+          <span class="preview-label">Pré-visualização ao vivo:</span>
+          <p class="preview-sentence">
+            Antes (erros sublinhados):
+            <span id="underline-preview-word-1" class="preview-word">nos vai</span>
+            <span id="underline-preview-word-2" class="preview-word">amanha</span>
+          </p>
+          <p class="preview-sentence">
+            Depois (marca-texto temporário):
+            <span id="highlight-preview-word-1" class="preview-highlight">Nós vamos</span>
+            <span id="highlight-preview-word-2" class="preview-highlight">amanhã.</span>
+          </p>
+        </div>
+      </section>
+
       <section class="card" aria-labelledby="heading-domains">
-        <h2 id="heading-domains">4. Sites Desativados</h2>
+        <h2 id="heading-domains">5. Sites Desativados</h2>
         <p class="muted">
           A extensão nunca exibirá o ícone nem processará textos nos domínios listados abaixo
           (incluindo subdomínios).

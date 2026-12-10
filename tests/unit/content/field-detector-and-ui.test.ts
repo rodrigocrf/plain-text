@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRevisionError } from '@/core/errors/app-error';
 import { detectEligibleField, SHADOW_HOST_TAG } from '@/content/field-detector';
 import { initializeContentScript, type OnboardingStorage } from '@/content/index';
+import { computeTriggerCoords } from '@/content/ui/trigger-button';
 
 function mockVisibleRect(el: HTMLElement): void {
   vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
@@ -278,6 +279,117 @@ describe('field-detector e UI em Shadow DOM', () => {
 
     expect(onRevision).toHaveBeenNthCalledWith(1, fieldA);
     expect(onRevision).toHaveBeenNthCalledWith(2, fieldB);
+
+    cleanup();
+  });
+
+  it('posiciona o ícone sempre fora da área de texto (sem cobrir texto em caixas expansíveis)', () => {
+    // Simula caixa do WhatsApp Web no rodapé que expandiu para 4 linhas
+    const whatsappRect = {
+      left: 340,
+      right: 1180,
+      top: 720,
+      bottom: 840,
+      width: 840,
+      height: 120,
+    };
+    const coordsAbove = computeTriggerCoords(whatsappRect, 1280, 900);
+    expect(coordsAbove).not.toBeNull();
+    // Fica estritamente acima da borda superior do campo (nunca dentro de top..bottom)
+    expect((coordsAbove?.top ?? 0) + (coordsAbove?.size ?? 0)).toBeLessThanOrEqual(
+      whatsappRect.top
+    );
+    expect(coordsAbove?.left).toBe(whatsappRect.right - 24);
+
+    // Simula barra de busca colada no topo da tela -> inverte para abaixo do campo
+    const topBarRect = {
+      left: 200,
+      right: 700,
+      top: 8,
+      bottom: 44,
+      width: 500,
+      height: 36,
+    };
+    const coordsBelow = computeTriggerCoords(topBarRect, 1280, 900);
+    expect(coordsBelow).not.toBeNull();
+    expect(coordsBelow?.top).toBeGreaterThanOrEqual(topBarRect.bottom);
+  });
+
+  it('exibe badge de contagem de erros e aplica perfil de daltonismo na camada de sublinhados', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Texto com corrije e obijetivu';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const spellcheckSpy = vi.fn(() =>
+      Promise.resolve([
+        { start: 10, end: 17 },
+        { start: 20, end: 29 },
+      ])
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialColorVisionProfile: 'tritanopia',
+      spellcheckFetcher: spellcheckSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const underlineLayer = requireHtmlElement(shadow, '[data-plain-text-underlines="true"]');
+
+    await vi.waitFor(() => {
+      expect(badge.hidden).toBe(false);
+    });
+    expect(badge.textContent).toBe('2');
+    expect(underlineLayer.getAttribute('data-color-profile')).toBe('tritanopia');
+    expect(underlineLayer.getAttribute('data-issue-count')).toBe('2');
+
+    cleanup();
+  });
+
+  it('aplica marca-texto temporário nos trechos corrigidos respeitando o perfil de daltonismo e limpa ao expirar', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai amanha';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialColorVisionProfile: 'deuteranopia',
+      initialRealtimeSpellcheckEnabled: false,
+      highlightDurationMs: 120,
+      revisionFetcher: () =>
+        Promise.resolve({
+          ok: true as const,
+          value: {
+            correctedText: 'Nós vamos amanhã.',
+            correctionCount: 3,
+            providerId: 'gemini' as const,
+          },
+        }),
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const highlightLayer = requireHtmlElement(shadow, '[data-plain-text-highlights="true"]');
+
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(highlightLayer.getAttribute('data-highlight-count')).toBe('3');
+    });
+    expect(highlightLayer.getAttribute('data-color-profile')).toBe('deuteranopia');
+
+    await vi.waitFor(() => {
+      expect(highlightLayer.getAttribute('data-highlight-count')).toBe('0');
+    });
 
     cleanup();
   });

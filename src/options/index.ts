@@ -1,8 +1,9 @@
-import type { ProviderId } from '@/shared/constants';
+import { COLOR_VISION_THEMES, type ColorVisionProfile, type ProviderId } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
 import {
   DEFAULT_EXTENSION_SETTINGS,
   hasActiveConsent,
+  isColorVisionProfile,
   type ExtensionSettings,
 } from '@/shared/storage-schema';
 import {
@@ -10,7 +11,9 @@ import {
   createChromeOptionsStore,
   removeDisabledDomain,
   withActiveProvider,
+  withColorVisionProfile,
   withGrantedConsent,
+  withRealtimeSpellcheck,
   withRevokedConsent,
   type OptionsStore,
 } from '@/options/options-store';
@@ -48,6 +51,13 @@ interface OptionsElements {
   readonly geminiConsentStatus: HTMLElement;
   readonly acceptGeminiBtn: HTMLButtonElement;
   readonly revokeGeminiBtn: HTMLButtonElement;
+  readonly realtimeSpellcheckToggle: HTMLInputElement;
+  readonly colorVisionSelect: HTMLSelectElement;
+  readonly colorVisionDescription: HTMLElement;
+  readonly previewWord1: HTMLElement;
+  readonly previewWord2: HTMLElement;
+  readonly previewHighlight1: HTMLElement;
+  readonly previewHighlight2: HTMLElement;
   readonly domainForm: HTMLFormElement;
   readonly domainInput: HTMLInputElement;
   readonly domainList: HTMLUListElement;
@@ -75,6 +85,13 @@ function queryOptionsElements(doc: Document): OptionsElements {
     geminiConsentStatus: getEl(doc, 'consent-status-gemini', HTMLElement),
     acceptGeminiBtn: getEl(doc, 'accept-consent-gemini', HTMLButtonElement),
     revokeGeminiBtn: getEl(doc, 'revoke-consent-gemini', HTMLButtonElement),
+    realtimeSpellcheckToggle: getEl(doc, 'realtime-spellcheck-toggle', HTMLInputElement),
+    colorVisionSelect: getEl(doc, 'color-vision-select', HTMLSelectElement),
+    colorVisionDescription: getEl(doc, 'color-vision-description', HTMLElement),
+    previewWord1: getEl(doc, 'underline-preview-word-1', HTMLElement),
+    previewWord2: getEl(doc, 'underline-preview-word-2', HTMLElement),
+    previewHighlight1: getEl(doc, 'highlight-preview-word-1', HTMLElement),
+    previewHighlight2: getEl(doc, 'highlight-preview-word-2', HTMLElement),
     domainForm: getEl(doc, 'disabled-domain-form', HTMLFormElement),
     domainInput: getEl(doc, 'disabled-domain-input', HTMLInputElement),
     domainList: getEl(doc, 'disabled-domains-list', HTMLUListElement),
@@ -145,6 +162,15 @@ class OptionsController {
     this.els.revokeGeminiBtn.addEventListener('click', () => {
       void this.handleConsentChange('gemini', false);
     });
+    this.els.realtimeSpellcheckToggle.addEventListener('change', () => {
+      void this.handleRealtimeToggle(this.els.realtimeSpellcheckToggle.checked);
+    });
+    this.els.colorVisionSelect.addEventListener('change', () => {
+      const value = this.els.colorVisionSelect.value;
+      if (isColorVisionProfile(value)) {
+        void this.handleColorVisionChange(value);
+      }
+    });
     this.els.domainForm.addEventListener('submit', (event) => {
       event.preventDefault();
       void this.handleAddDomain();
@@ -171,7 +197,30 @@ class OptionsController {
       this.settings,
       'gemini'
     );
+    this.renderAccessibilityControls();
     this.renderDisabledDomains();
+  }
+
+  private renderAccessibilityControls(): void {
+    this.els.realtimeSpellcheckToggle.checked = this.settings.realtimeSpellcheckEnabled;
+    this.els.colorVisionSelect.value = this.settings.colorVisionProfile;
+    this.els.colorVisionSelect.disabled = !this.settings.realtimeSpellcheckEnabled;
+
+    const theme = COLOR_VISION_THEMES[this.settings.colorVisionProfile];
+    this.els.colorVisionDescription.textContent = theme.description;
+
+    const underlineStyle = theme.pattern === 'dashed' ? 'dashed' : 'solid';
+    for (const el of [this.els.previewWord1, this.els.previewWord2]) {
+      el.style.textDecorationStyle = underlineStyle;
+      el.style.textDecorationColor = theme.underlineColor;
+      el.setAttribute('data-color-profile', theme.profile);
+    }
+    for (const el of [this.els.previewHighlight1, this.els.previewHighlight2]) {
+      el.style.backgroundColor = theme.highlightBg;
+      el.style.border = theme.pattern === 'dashed' ? `1.5px solid ${theme.highlightBorder}` : '';
+      el.style.borderBottom = `1.5px solid ${theme.highlightBorder}`;
+      el.setAttribute('data-color-profile', theme.profile);
+    }
   }
 
   private renderDisabledDomains(): void {
@@ -300,6 +349,20 @@ class OptionsController {
       ? 'Consentimento registrado para Gemini.'
       : 'Consentimento revogado para Gemini.';
     await this.persistSettings(next, message);
+  }
+
+  private async handleRealtimeToggle(enabled: boolean): Promise<void> {
+    const next = withRealtimeSpellcheck(this.settings, enabled);
+    const message = enabled
+      ? 'Sublinhado em tempo real ativado.'
+      : 'Sublinhado em tempo real desativado.';
+    await this.persistSettings(next, message);
+  }
+
+  private async handleColorVisionChange(profile: ColorVisionProfile): Promise<void> {
+    const next = withColorVisionProfile(this.settings, profile);
+    const theme = COLOR_VISION_THEMES[profile];
+    await this.persistSettings(next, `Modo de cor atualizado: ${theme.label}.`);
   }
 
   private async handleAddDomain(): Promise<void> {

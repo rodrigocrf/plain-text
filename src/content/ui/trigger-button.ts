@@ -1,11 +1,10 @@
-import { DOUBLE_CLICK_DEBOUNCE_MS } from '@/shared/constants';
+import { DOUBLE_CLICK_DEBOUNCE_MS, type UnderlineTheme } from '@/shared/constants';
 import { createStateIcon, type TriggerVisualState } from '@/content/ui/icons';
 import type { AnchorCoords } from '@/content/ui/tooltip';
 
 export const TRIGGER_SIZE_PX = 24;
-const TRIGGER_INSET_PX = 6;
+const OUTSIDE_GAP_PX = 6;
 const VIEWPORT_MARGIN_PX = 4;
-const SINGLE_LINE_HEIGHT_THRESHOLD_PX = 48;
 
 const STATE_ARIA_LABELS: Readonly<Record<TriggerVisualState, string>> = {
   idle: 'Plain Text: dê dois cliques para revisar ortografia e pontuação',
@@ -21,6 +20,12 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+/**
+ * Posiciona o ícone sempre FORA da área de texto (acima da borda superior direita,
+ * invertendo para abaixo da borda inferior direita apenas se o campo estiver colado
+ * no topo da tela), garantindo que nunca cubra nenhuma letra mesmo em caixas que
+ * expandem verticalmente (ex.: WhatsApp Web, textarea multilinha).
+ */
 export function computeTriggerCoords(
   rect: Pick<DOMRectReadOnly, 'left' | 'right' | 'top' | 'bottom' | 'width' | 'height'>,
   viewportWidth: number,
@@ -35,22 +40,34 @@ export function computeTriggerCoords(
     return null;
   }
 
-  const rawLeft = rect.right - TRIGGER_SIZE_PX - TRIGGER_INSET_PX;
-  const left = clamp(
-    rawLeft,
+  const aboveTop = rect.top - TRIGGER_SIZE_PX - OUTSIDE_GAP_PX;
+  const belowTop = rect.bottom + OUTSIDE_GAP_PX;
+  const fitsAbove = aboveTop >= VIEWPORT_MARGIN_PX;
+  const fitsBelow = belowTop + TRIGGER_SIZE_PX <= viewportHeight - VIEWPORT_MARGIN_PX;
+
+  let left = clamp(
+    rect.right - TRIGGER_SIZE_PX,
     VIEWPORT_MARGIN_PX,
     viewportWidth - TRIGGER_SIZE_PX - VIEWPORT_MARGIN_PX
   );
+  let top: number;
 
-  const rawTop =
-    rect.height <= SINGLE_LINE_HEIGHT_THRESHOLD_PX
-      ? rect.top + (rect.height - TRIGGER_SIZE_PX) / 2
-      : rect.top + TRIGGER_INSET_PX;
-  const top = clamp(
-    rawTop,
-    VIEWPORT_MARGIN_PX,
-    viewportHeight - TRIGGER_SIZE_PX - VIEWPORT_MARGIN_PX
-  );
+  if (fitsAbove) {
+    top = aboveTop;
+  } else if (fitsBelow) {
+    top = belowTop;
+  } else {
+    // Campo ocupa toda a altura da tela: tenta posicionar fora da borda direita
+    const rightOutside = rect.right + OUTSIDE_GAP_PX;
+    if (rightOutside + TRIGGER_SIZE_PX <= viewportWidth - VIEWPORT_MARGIN_PX) {
+      left = rightOutside;
+    }
+    top = clamp(
+      rect.bottom - TRIGGER_SIZE_PX - OUTSIDE_GAP_PX,
+      VIEWPORT_MARGIN_PX,
+      viewportHeight - TRIGGER_SIZE_PX - VIEWPORT_MARGIN_PX
+    );
+  }
 
   return { left, top, size: TRIGGER_SIZE_PX };
 }
@@ -58,7 +75,10 @@ export function computeTriggerCoords(
 export class TriggerButton {
   public readonly element: HTMLButtonElement;
   private readonly doc: Document;
+  private readonly iconSlot: HTMLSpanElement;
+  private readonly badgeEl: HTMLSpanElement;
   private state: TriggerVisualState = 'idle';
+  private issueCount = 0;
   private lastTriggeredAtMs = 0;
 
   constructor(parent: HTMLElement, onDoubleClick: () => void, doc: Document = document) {
@@ -68,6 +88,17 @@ export class TriggerButton {
     this.element.className = 'pt-trigger';
     this.element.setAttribute('data-plain-text-trigger', 'true');
     this.element.hidden = true;
+
+    this.iconSlot = doc.createElement('span');
+    this.iconSlot.className = 'pt-trigger-icon';
+
+    this.badgeEl = doc.createElement('span');
+    this.badgeEl.className = 'pt-trigger-badge';
+    this.badgeEl.setAttribute('data-plain-text-badge', 'true');
+    this.badgeEl.hidden = true;
+
+    this.element.appendChild(this.iconSlot);
+    this.element.appendChild(this.badgeEl);
 
     this.setState('idle');
 
@@ -104,9 +135,37 @@ export class TriggerButton {
   public setState(nextState: TriggerVisualState): void {
     this.state = nextState;
     this.element.setAttribute('data-state', nextState);
-    this.element.setAttribute('aria-label', STATE_ARIA_LABELS[nextState]);
     this.element.setAttribute('aria-busy', nextState === 'loading' ? 'true' : 'false');
-    this.element.replaceChildren(createStateIcon(nextState, this.doc));
+    this.iconSlot.replaceChildren(createStateIcon(nextState, this.doc));
+    this.syncBadgeVisibility();
+    this.syncAriaLabel();
+  }
+
+  public setIssueCount(count: number, theme: UnderlineTheme): void {
+    this.issueCount = Math.max(0, count);
+    this.badgeEl.textContent = this.issueCount > 9 ? '9+' : String(this.issueCount);
+    this.badgeEl.style.backgroundColor = theme.badgeBg;
+    this.badgeEl.style.color = theme.badgeText;
+    this.element.setAttribute('data-issue-count', String(this.issueCount));
+    this.syncBadgeVisibility();
+    this.syncAriaLabel();
+  }
+
+  private syncBadgeVisibility(): void {
+    this.badgeEl.hidden = this.state !== 'idle' || this.issueCount <= 0;
+  }
+
+  private syncAriaLabel(): void {
+    if (this.state === 'idle' && this.issueCount > 0) {
+      const plural =
+        this.issueCount === 1 ? 'possível erro ortográfico' : 'possíveis erros ortográficos';
+      this.element.setAttribute(
+        'aria-label',
+        `Plain Text: ${String(this.issueCount)} ${plural} — dê dois cliques para revisar`
+      );
+      return;
+    }
+    this.element.setAttribute('aria-label', STATE_ARIA_LABELS[this.state]);
   }
 
   public getState(): TriggerVisualState {

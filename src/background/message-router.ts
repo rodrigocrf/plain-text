@@ -1,18 +1,22 @@
 import { createRevisionError } from '@/core/errors/app-error';
 import { isSupportedPageOrigin } from '@/core/security/sensitive-field';
 import type { RevisionService } from '@/background/revision-service';
+import type { SpellcheckService } from '@/background/spellcheck-service';
 import type { StorageService } from '@/background/storage-service';
 import { logSafe } from '@/shared/logger';
 import {
   parseContentRuntimeRequest,
   parseOptionsRuntimeRequest,
   type AckResponse,
+  type ContentRuntimeRequest,
   type PublicConfigResponse,
   type ReviseTextResponse,
+  type SpellcheckTextResponse,
 } from '@/shared/messages';
 import { hasActiveConsent, isHostnameDisabled } from '@/shared/storage-schema';
 
-export type RouterResponse = ReviseTextResponse | PublicConfigResponse | AckResponse;
+export type RouterResponse =
+  ReviseTextResponse | SpellcheckTextResponse | PublicConfigResponse | AckResponse;
 
 export interface MessageSenderInfo {
   readonly id?: string | undefined;
@@ -25,6 +29,7 @@ export interface MessageRouterDeps {
   readonly allowLocalhostHttp: boolean;
   readonly storage: StorageService;
   readonly revisionService: RevisionService;
+  readonly spellcheckService?: SpellcheckService;
   readonly openOptionsPage: () => Promise<void>;
 }
 
@@ -114,35 +119,17 @@ async function handleGetPublicConfig(
       hasConsentForActiveProvider: hasActiveConsent(settings, settings.activeProvider),
       isDomainDisabled: isHostnameDisabled(senderHostname, settings.disabledDomains),
       hasSeenOnboardingTooltip,
+      realtimeSpellcheckEnabled: settings.realtimeSpellcheckEnabled,
+      colorVisionProfile: settings.colorVisionProfile,
     },
   };
 }
 
-async function handleContentMessage(
-  rawMsg: unknown,
+async function handleReviseText(
+  req: Extract<ContentRuntimeRequest, { readonly type: 'REVISE_TEXT' }>,
   senderHostname: string,
   deps: MessageRouterDeps
-): Promise<RouterResponse> {
-  const parsed = parseContentRuntimeRequest(rawMsg);
-  if (!parsed.ok) {
-    return { ok: false, requestId: 'unknown', error: parsed.error };
-  }
-
-  const req = parsed.value;
-  if (req.type === 'OPEN_OPTIONS') {
-    await deps.openOptionsPage();
-    return { ok: true, requestId: req.requestId };
-  }
-
-  if (req.type === 'MARK_ONBOARDING_SEEN') {
-    await deps.storage.markOnboardingTooltipSeen();
-    return { ok: true, requestId: req.requestId };
-  }
-
-  if (req.type === 'GET_PUBLIC_CONFIG') {
-    return handleGetPublicConfig(req.requestId, senderHostname, deps);
-  }
-
+): Promise<ReviseTextResponse> {
   const revision = await deps.revisionService.reviseText({
     requestId: req.requestId,
     text: req.text,
@@ -161,6 +148,38 @@ async function handleContentMessage(
     correctionCount: revision.value.correctionCount,
     providerId: revision.value.providerId,
   };
+}
+
+async function handleContentMessage(
+  rawMsg: unknown,
+  senderHostname: string,
+  deps: MessageRouterDeps
+): Promise<RouterResponse> {
+  const parsed = parseContentRuntimeRequest(rawMsg);
+  if (!parsed.ok) {
+    return { ok: false, requestId: 'unknown', error: parsed.error };
+  }
+
+  const req = parsed.value;
+  if (req.type === 'OPEN_OPTIONS') {
+    await deps.openOptionsPage();
+    return { ok: true, requestId: req.requestId };
+  }
+  if (req.type === 'MARK_ONBOARDING_SEEN') {
+    await deps.storage.markOnboardingTooltipSeen();
+    return { ok: true, requestId: req.requestId };
+  }
+  if (req.type === 'GET_PUBLIC_CONFIG') {
+    return handleGetPublicConfig(req.requestId, senderHostname, deps);
+  }
+  if (req.type === 'SPELLCHECK_TEXT') {
+    const issues = deps.spellcheckService
+      ? await deps.spellcheckService.spellcheckText({ text: req.text, senderHostname })
+      : [];
+    return { ok: true, requestId: req.requestId, issues };
+  }
+
+  return handleReviseText(req, senderHostname, deps);
 }
 
 export async function routeRuntimeMessage(

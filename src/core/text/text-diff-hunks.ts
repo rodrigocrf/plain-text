@@ -156,3 +156,121 @@ export function computeTextDiffHunks(original: string, corrected: string): TextD
   const pairs = collectMatchedPairs(a, b, table);
   return hunksFromMatchedPairs(original, corrected, a, b, pairs);
 }
+
+export interface TextSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+const WORD_CHAR_PATTERN = /[\p{L}\p{N}]/u;
+
+function isWordCharAt(text: string, index: number): boolean {
+  return WORD_CHAR_PATTERN.test(text[index] ?? '');
+}
+
+function findWordBefore(text: string, pos: number): TextSpan | null {
+  let cursor = Math.min(pos, text.length);
+  while (cursor > 0 && !isWordCharAt(text, cursor - 1)) {
+    cursor -= 1;
+  }
+  const end = cursor;
+  while (cursor > 0 && isWordCharAt(text, cursor - 1)) {
+    cursor -= 1;
+  }
+  return end > cursor ? { start: cursor, end } : null;
+}
+
+function findWordAfter(text: string, pos: number): TextSpan | null {
+  let start = Math.min(pos, text.length);
+  while (start < text.length && !isWordCharAt(text, start)) {
+    start += 1;
+  }
+  let end = start;
+  while (end < text.length && isWordCharAt(text, end)) {
+    end += 1;
+  }
+  return end > start ? { start, end } : null;
+}
+
+function expandZeroWidthSpan(text: string, pos: number): TextSpan | null {
+  if (text.length === 0) {
+    return null;
+  }
+  return findWordBefore(text, pos) ?? findWordAfter(text, pos);
+}
+
+export function mergeTextSpans(spans: readonly TextSpan[]): TextSpan[] {
+  if (spans.length <= 1) {
+    return spans.filter((s) => s.end > s.start);
+  }
+  const sorted = [...spans]
+    .filter((s) => s.end > s.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const merged: TextSpan[] = [];
+  for (const span of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && span.start < prev.end) {
+      merged[merged.length - 1] = { start: prev.start, end: Math.max(prev.end, span.end) };
+    } else {
+      merged.push(span);
+    }
+  }
+  return merged;
+}
+
+export function computeErrorSpansFromDiff(original: string, corrected: string): TextSpan[] {
+  const hunks = computeTextDiffHunks(original, corrected);
+  const rawSpans: TextSpan[] = [];
+
+  for (const hunk of hunks) {
+    if (hunk.end > hunk.start) {
+      rawSpans.push({ start: hunk.start, end: hunk.end });
+    } else {
+      const anchored = expandZeroWidthSpan(original, hunk.start);
+      if (anchored) {
+        rawSpans.push(anchored);
+      }
+    }
+  }
+  return mergeTextSpans(rawSpans);
+}
+
+function trimHighlightBounds(text: string, start: number, end: number): TextSpan | null {
+  let s = start;
+  let e = end;
+  while (s < e && /\s/.test(text[s] ?? '')) {
+    s += 1;
+  }
+  while (e > s && /\s/.test(text[e - 1] ?? '')) {
+    e -= 1;
+  }
+  if (e > s) {
+    return { start: s, end: e };
+  }
+  return end > start ? { start, end } : null;
+}
+
+export function computeCorrectedSpansFromDiff(original: string, corrected: string): TextSpan[] {
+  const hunks = computeTextDiffHunks(original, corrected);
+  const rawSpans: TextSpan[] = [];
+  let delta = 0;
+
+  for (const hunk of hunks) {
+    const corrStart = hunk.start + delta;
+    const corrEnd = corrStart + hunk.replacement.length;
+    if (corrEnd > corrStart) {
+      const trimmed = trimHighlightBounds(corrected, corrStart, corrEnd);
+      if (trimmed) {
+        rawSpans.push(trimmed);
+      }
+    } else {
+      const anchored = expandZeroWidthSpan(corrected, corrStart);
+      if (anchored) {
+        rawSpans.push(anchored);
+      }
+    }
+    delta += hunk.replacement.length - (hunk.end - hunk.start);
+  }
+  return mergeTextSpans(rawSpans);
+}

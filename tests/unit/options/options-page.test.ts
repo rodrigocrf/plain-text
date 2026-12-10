@@ -8,10 +8,12 @@ import {
   createInMemoryOptionsStore,
   removeDisabledDomain,
   withActiveProvider,
+  withColorVisionProfile,
   withGrantedConsent,
+  withRealtimeSpellcheck,
   withRevokedConsent,
 } from '@/options/options-store';
-import { LGPD_CONSENT_VERSION } from '@/shared/constants';
+import { COLOR_VISION_THEMES, LGPD_CONSENT_VERSION } from '@/shared/constants';
 import { DEFAULT_EXTENSION_SETTINGS, hasActiveConsent } from '@/shared/storage-schema';
 
 function mountOptionsHtml(): void {
@@ -61,6 +63,12 @@ describe('options-store e página de opções', () => {
 
     const removed = removeDisabledDomain(added.settings, 'banco.exemplo.com.br');
     expect(removed.disabledDomains).toEqual([]);
+
+    const toggledOff = withRealtimeSpellcheck(removed, false);
+    expect(toggledOff.realtimeSpellcheckEnabled).toBe(false);
+
+    const deuteranopia = withColorVisionProfile(toggledOff, 'deuteranopia');
+    expect(deuteranopia.colorVisionProfile).toBe('deuteranopia');
   });
 
   it('salva chave, exibe feedback visual inline de carregando/sucesso/erro no teste de conexão e remove chave', async () => {
@@ -151,6 +159,43 @@ describe('options-store e página de opções', () => {
 
     await vi.waitFor(() => {
       expect(domainList.children.length).toBe(0);
+    });
+  });
+
+  it('alterna verificação em tempo real offline e modos de daltonismo atualizando pré-visualização de sublinhado reto e marca-texto', async () => {
+    const store = createInMemoryOptionsStore(DEFAULT_EXTENSION_SETTINGS, false);
+    await initializeOptionsPage({ doc: document, store });
+
+    const toggle = getRequiredEl('realtime-spellcheck-toggle', HTMLInputElement);
+    const select = getRequiredEl('color-vision-select', HTMLSelectElement);
+    const desc = getRequiredEl('color-vision-description', HTMLElement);
+    const preview1 = getRequiredEl('underline-preview-word-1', HTMLElement);
+    const highlight1 = getRequiredEl('highlight-preview-word-1', HTMLElement);
+
+    expect(toggle.checked).toBe(true);
+    expect(select.value).toBe('default');
+    expect(preview1.style.textDecorationStyle).toBe('solid');
+    expect(highlight1.getAttribute('data-color-profile')).toBe('default');
+
+    select.value = 'protanopia';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(preview1.getAttribute('data-color-profile')).toBe('protanopia');
+      expect(highlight1.getAttribute('data-color-profile')).toBe('protanopia');
+    });
+    expect(preview1.style.textDecorationStyle).toBe('solid');
+    expect(desc.textContent).toBe(COLOR_VISION_THEMES.protanopia.description);
+
+    select.value = 'achromatopsia';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(preview1.style.textDecorationStyle).toBe('dashed');
+    });
+
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(select.disabled).toBe(true);
     });
   });
 });

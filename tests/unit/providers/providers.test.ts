@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AIProvider } from '@/core/ai/ai-provider';
 import { ChromeBuiltInProvider } from '@/providers/chrome-builtin-provider';
-import { GeminiProvider, pickBestGeminiFlashModel } from '@/providers/gemini-provider';
+import {
+  GeminiProvider,
+  pickBestGeminiFlashModel,
+  resolveThinkingConfigForModel,
+} from '@/providers/gemini-provider';
 
 const instantSleep = (): Promise<void> => Promise.resolve();
 
@@ -233,6 +237,48 @@ describe('AIProvider implementations', () => {
       ],
     });
     expect(pickBestGeminiFlashModel(payload)).toBe('gemini-3.8-flash');
+  });
+
+  it('resolveThinkingConfigForModel minimiza latência por família e faz fallback seguro em HTTP 400 de thinkingConfig', async () => {
+    expect(resolveThinkingConfigForModel('gemini-3.5-flash-lite')).toEqual({
+      thinkingLevel: 'minimal',
+    });
+    expect(resolveThinkingConfigForModel('gemini-2.5-flash')).toEqual({
+      thinkingBudget: 0,
+    });
+    expect(resolveThinkingConfigForModel('gemini-2.0-flash')).toBeUndefined();
+
+    let callIndex = 0;
+    const fallbackFetch = vi.fn<typeof fetch>(() => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return Promise.resolve(
+          createJsonResponse(
+            { error: { status: 'INVALID_ARGUMENT', message: 'thinkingConfig not supported' } },
+            400
+          )
+        );
+      }
+      return Promise.resolve(
+        createJsonResponse({
+          candidates: [{ content: { parts: [{ text: '{"correctedText":"Tudo certo."}' }] } }],
+        })
+      );
+    });
+
+    const provider = new GeminiProvider({
+      apiKey: 'demo-key',
+      modelId: 'gemini-3.99-custom-test',
+      fetchImpl: fallbackFetch,
+      sleepImpl: instantSleep,
+    });
+    const res = await provider.revise(
+      { text: 'Tudo certo', language: 'pt-BR', requestId: 'req-nt' },
+      new AbortController().signal
+    );
+    expect(res.ok).toBe(true);
+    expect(fallbackFetch).toHaveBeenCalledTimes(2);
+    expect(resolveThinkingConfigForModel('gemini-3.99-custom-test')).toBeUndefined();
   });
 
   it('ChromeBuiltInProvider permanece inativo retornando PROVIDER_DISABLED', async () => {

@@ -2,6 +2,7 @@ import { createRevisionError } from '@/core/errors/app-error';
 import { routeRuntimeMessage, type MessageRouterDeps } from '@/background/message-router';
 import { ChromeSessionRateLimitStore, SlidingWindowRateLimiter } from '@/background/rate-limiter';
 import { RevisionService } from '@/background/revision-service';
+import { SpellcheckService } from '@/background/spellcheck-service';
 import { ChromeStorageService } from '@/background/storage-service';
 import { logSafe } from '@/shared/logger';
 
@@ -11,12 +12,14 @@ function createDefaultRouterDeps(): MessageRouterDeps {
     store: new ChromeSessionRateLimitStore(),
   });
   const revisionService = new RevisionService({ storage, rateLimiter });
+  const spellcheckService = new SpellcheckService({ storage });
 
   return {
     runtimeId: chrome.runtime.id,
     allowLocalhostHttp: import.meta.env.MODE === 'e2e',
     storage,
     revisionService,
+    spellcheckService,
     openOptionsPage: () => chrome.runtime.openOptionsPage(),
   };
 }

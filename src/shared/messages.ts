@@ -25,6 +25,19 @@ export interface ReviseTextRequest {
   readonly language: SupportedLanguage;
 }
 
+export interface SpellcheckTextRequest {
+  readonly type: 'SPELLCHECK_TEXT';
+  readonly protocolVersion: typeof PROTOCOL_VERSION;
+  readonly requestId: string;
+  readonly text: string;
+  readonly language: SupportedLanguage;
+}
+
+export interface SpellcheckWordSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface GetPublicConfigRequest {
   readonly type: 'GET_PUBLIC_CONFIG';
   readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -51,7 +64,11 @@ export interface TestProviderConnectionRequest {
 }
 
 export type ContentRuntimeRequest =
-  ReviseTextRequest | GetPublicConfigRequest | OpenOptionsRequest | MarkOnboardingSeenRequest;
+  | ReviseTextRequest
+  | SpellcheckTextRequest
+  | GetPublicConfigRequest
+  | OpenOptionsRequest
+  | MarkOnboardingSeenRequest;
 
 export type OptionsRuntimeRequest = TestProviderConnectionRequest;
 
@@ -62,6 +79,18 @@ export type ReviseTextResponse =
       readonly correctedText: string;
       readonly correctionCount: number;
       readonly providerId: ProviderId;
+    }
+  | {
+      readonly ok: false;
+      readonly requestId: string;
+      readonly error: RevisionError;
+    };
+
+export type SpellcheckTextResponse =
+  | {
+      readonly ok: true;
+      readonly requestId: string;
+      readonly issues: readonly SpellcheckWordSpan[];
     }
   | {
       readonly ok: false;
@@ -117,23 +146,34 @@ function hasForbiddenContentKeys(record: Record<string, unknown>): boolean {
   return Object.keys(record).some((key) => FORBIDDEN_CONTENT_KEYS.has(key));
 }
 
-function parseReviseTextPayload(
+function parseTextRequestPayload<T extends 'REVISE_TEXT' | 'SPELLCHECK_TEXT'>(
+  type: T,
   requestId: string,
-  record: Record<string, unknown>
-): Result<ReviseTextRequest, RevisionError> {
+  record: Record<string, unknown>,
+  allowEmpty: boolean
+): Result<
+  {
+    readonly type: T;
+    readonly protocolVersion: typeof PROTOCOL_VERSION;
+    readonly requestId: string;
+    readonly text: string;
+    readonly language: SupportedLanguage;
+  },
+  RevisionError
+> {
   const text = record['text'];
   const language = record['language'];
   if (typeof text !== 'string' || language !== SUPPORTED_LANGUAGE) {
     return err(createRevisionError('INVALID_PAYLOAD', false));
   }
-  if (text.trim().length === 0) {
+  if (!allowEmpty && text.trim().length === 0) {
     return err(createRevisionError('INVALID_PAYLOAD', false));
   }
   if (text.length > MAX_TEXT_LENGTH_CHARS) {
     return err(createRevisionError('TEXT_TOO_LONG', false));
   }
   return ok({
-    type: 'REVISE_TEXT',
+    type,
     protocolVersion: PROTOCOL_VERSION,
     requestId,
     text,
@@ -155,7 +195,10 @@ export function parseContentRuntimeRequest(
   }
 
   if (type === 'REVISE_TEXT') {
-    return parseReviseTextPayload(requestId, record);
+    return parseTextRequestPayload('REVISE_TEXT', requestId, record, false);
+  }
+  if (type === 'SPELLCHECK_TEXT') {
+    return parseTextRequestPayload('SPELLCHECK_TEXT', requestId, record, true);
   }
   if (type === 'GET_PUBLIC_CONFIG' || type === 'OPEN_OPTIONS' || type === 'MARK_ONBOARDING_SEEN') {
     return ok({ type, protocolVersion: PROTOCOL_VERSION, requestId });

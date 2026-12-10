@@ -1,6 +1,8 @@
 import {
+  COLOR_VISION_PROFILES,
   LGPD_CONSENT_VERSION,
   SUPPORTED_LANGUAGE,
+  type ColorVisionProfile,
   type ProviderId,
   type SupportedLanguage,
 } from '@/shared/constants';
@@ -24,6 +26,8 @@ export interface ExtensionSettings {
   readonly language: SupportedLanguage;
   readonly disabledDomains: readonly string[];
   readonly consents: Readonly<Partial<Record<ProviderId, ProviderConsentRecord>>>;
+  readonly realtimeSpellcheckEnabled: boolean;
+  readonly colorVisionProfile: ColorVisionProfile;
 }
 
 export interface PublicConfig {
@@ -31,9 +35,12 @@ export interface PublicConfig {
   readonly hasConsentForActiveProvider: boolean;
   readonly isDomainDisabled: boolean;
   readonly hasSeenOnboardingTooltip: boolean;
+  readonly realtimeSpellcheckEnabled: boolean;
+  readonly colorVisionProfile: ColorVisionProfile;
 }
 
 const VALID_PROVIDER_IDS = new Set<string>(['gemini', 'chrome-builtin']);
+const VALID_COLOR_VISION_PROFILES = new Set<string>(COLOR_VISION_PROFILES);
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const MAX_DISABLED_DOMAINS = 200;
 const MAX_API_KEY_LENGTH = 256;
@@ -43,6 +50,8 @@ export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
   language: SUPPORTED_LANGUAGE,
   disabledDomains: [],
   consents: {},
+  realtimeSpellcheckEnabled: true,
+  colorVisionProfile: 'default',
 };
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -51,6 +60,10 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
 
 export function isProviderId(value: unknown): value is ProviderId {
   return typeof value === 'string' && VALID_PROVIDER_IDS.has(value);
+}
+
+export function isColorVisionProfile(value: unknown): value is ColorVisionProfile {
+  return typeof value === 'string' && VALID_COLOR_VISION_PROFILES.has(value);
 }
 
 export function normalizeHostname(raw: string): string | null {
@@ -134,11 +147,21 @@ export function parseExtensionSettings(raw: unknown): ExtensionSettings {
       ? SUPPORTED_LANGUAGE
       : DEFAULT_EXTENSION_SETTINGS.language;
 
+  const realtimeSpellcheckEnabled =
+    typeof raw['realtimeSpellcheckEnabled'] === 'boolean'
+      ? raw['realtimeSpellcheckEnabled']
+      : DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled;
+  const colorVisionProfile = isColorVisionProfile(raw['colorVisionProfile'])
+    ? raw['colorVisionProfile']
+    : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile;
+
   return {
     activeProvider,
     language,
     disabledDomains: parseDisabledDomains(raw['disabledDomains']),
     consents: parseConsentsMap(raw['consents']),
+    realtimeSpellcheckEnabled,
+    colorVisionProfile,
   };
 }
 

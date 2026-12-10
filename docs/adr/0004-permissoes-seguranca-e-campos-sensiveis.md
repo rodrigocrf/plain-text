@@ -39,6 +39,13 @@ Seguindo `extension-security-hardening/references/sensitive-fields-heuristics.md
 - **Sempre bloqueados:** `password`, `hidden`, `tel`, `number`, `url`, `file`, tokens `autocomplete` sensíveis (`current-password`, `new-password`, `one-time-code`, `cc-*`, `webauthn`, `username`), regex em `name`/`id`/`placeholder`/`aria-label`/`data-*` (senha, token, OTP, CVV, cartão, CPF, CNPJ, chave PIX, etc.), `disabled`/`readOnly`/`aria-readonly="true"`, campos ocultos, `data-no-proofread`/`data-1p-ignore`/`data-lpignore="true"`, `spellcheck="false"`, editores de código e editores canvas.
 - **Filtro local de conteúdo sensível colado:** antes de enviar texto ao provedor externo, bloquear localmente se detectar padrões claros de chaves de API (`AIza...`, `gsk_...`, `sk-...`), blocos PEM privados ou números de cartão válidos pelo algoritmo de Luhn.
 
+### 4. Verificação em Tempo Real 100% Local/Offline (Preservação Integral da LGPD)
+
+- **Aderência estrita a `lgpd-consent-checklist.md` §2:** nenhuma requisição externa é enviada enquanto o usuário digita ou pausa a digitação. A verificação em tempo real roda integralmente offline no Service Worker combinando:
+  1. Motor Hunspell em TypeScript puro (`src/core/spellcheck/hunspell-checker.ts`) alimentado pelo dicionário oficial VERO `pt-BR` comprimido em gzip no build (`dictionaries/pt-BR.{aff,dic}.gz`, ~1,37 MB, descomprimido localmente via `DecompressionStream('gzip')`, sem `web_accessible_resources`).
+  2. Motor de regras gramaticais e tipográficas PT-BR (`src/core/spellcheck/local-grammar-rules.ts`): concordância frequente (`nos vai`, `a gente vamos`, `eles vai`, `para mim fazer`, `houveram`, `menas`), acentos omitidos de alta frequência ignorados por homógrafos verbais (`amanha`, `virgula`, `sabado`, `o numero`, `sem duvida`, `a ultima`, `no inicio`), vírgulas estruturais (após locuções/saudações iniciais e antes de adversativas/conclusivas), espaços duplos, espaçamento de pontuação, palavras repetidas e inicial minúscula.
+- **Revisão semântica/gramatical completa por IA (Gemini):** ocorre exclusivamente sob demanda no duplo clique explícito (com `thinkingConfig` mínimo/0, prompt compacto, chunking paralelo e cache volátil em RAM + coalescência _single-flight_), mediante consentimento explícito e bloqueio fail-closed de campos/conteúdos sensíveis.
+
 ## Alternativas consideradas
 
 - **Opção A — Usar `optional_host_permissions` desde o MVP:** reduz permissões iniciais, mas `chrome.permissions.request()` abre diálogo nativo do navegador que complica a automação E2E em Playwright sem ganho adicional de segurança em relação a dois domínios HTTPS estritos de API já protegidos por consentimento explícito no fluxo.

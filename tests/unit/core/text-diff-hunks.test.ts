@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { computeTextDiffHunks } from '@/core/text/text-diff-hunks';
+import {
+  computeCorrectedSpansFromDiff,
+  computeErrorSpansFromDiff,
+  computeTextDiffHunks,
+} from '@/core/text/text-diff-hunks';
 
 function applyHunks(original: string, hunks: ReturnType<typeof computeTextDiffHunks>): string {
   let result = original;
@@ -46,5 +50,31 @@ describe('computeTextDiffHunks', () => {
     const hunks = computeTextDiffHunks(original, corrected);
     expect(hunks.some((h) => h.replacement === '')).toBe(true);
     expect(applyHunks(original, hunks)).toBe(corrected);
+  });
+
+  it('mapeia todos os erros (concordância, vírgula, ortografia, espaços) e trechos corrigidos para marca-texto', () => {
+    const original = 'testando essa josa nos vai tudo amanha junto.';
+    const corrected = 'Testando essa joça, nós vamos todos amanhã juntos.';
+
+    const errorSpans = computeErrorSpansFromDiff(original, corrected);
+    const errorWords = errorSpans.map((s) => original.slice(s.start, s.end));
+    expect(errorWords).toEqual(['testando', 'josa', 'nos', 'vai', 'tudo', 'amanha', 'junto']);
+
+    const correctedSpans = computeCorrectedSpansFromDiff(original, corrected);
+    const highlighted = correctedSpans.map((s) => corrected.slice(s.start, s.end));
+    expect(highlighted).toContain('Testando');
+    expect(highlighted).toContain('joça,');
+    expect(highlighted).toContain('nós');
+    expect(highlighted).toContain('vamos');
+    expect(highlighted).toContain('todos');
+    expect(highlighted).toContain('amanhã');
+    expect(highlighted).toContain('juntos');
+    expect(highlighted).not.toContain('essa');
+
+    // Inserção pura de vírgula ancora na palavra imediatamente anterior
+    const commaOrig = 'Segundo meus testes a extensão funciona.';
+    const commaCorr = 'Segundo meus testes, a extensão funciona.';
+    const commaErrors = computeErrorSpansFromDiff(commaOrig, commaCorr);
+    expect(commaErrors.map((s) => commaOrig.slice(s.start, s.end))).toEqual(['testes']);
   });
 });
