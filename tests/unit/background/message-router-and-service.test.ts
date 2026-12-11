@@ -4,16 +4,21 @@ import {
   type MessageRouterDeps,
   type MessageSenderInfo,
 } from '@/background/message-router';
-import { InMemoryRateLimitStore, SlidingWindowRateLimiter } from '@/background/rate-limiter';
+import {
+  ChromeSessionRateLimitStore,
+  InMemoryRateLimitStore,
+  SlidingWindowRateLimiter,
+} from '@/background/rate-limiter';
 import { RevisionService } from '@/background/revision-service';
 import { SpellcheckService } from '@/background/spellcheck-service';
-import { createInMemoryStorageService } from '@/background/storage-service';
+import { ChromeStorageService, createInMemoryStorageService } from '@/background/storage-service';
 import { HunspellChecker } from '@/core/spellcheck/hunspell-checker';
 import { LGPD_CONSENT_VERSION, MAX_TEXT_LENGTH_CHARS, PROTOCOL_VERSION } from '@/shared/constants';
 import { parseContentRuntimeRequest } from '@/shared/messages';
 import {
   DEFAULT_EXTENSION_SETTINGS,
   parseExtensionSettings,
+  STORAGE_KEYS,
   type ExtensionSettings,
 } from '@/shared/storage-schema';
 
@@ -485,5 +490,228 @@ describe('messages, message-router e revision-service', () => {
     );
     expect(delayedFetch).toHaveBeenCalledTimes(1);
     expect(r3?.ok).toBe(true);
+  });
+
+  it('reaproveita cache por parágrafo ao editar apenas parte de um texto multiparágrafo', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-10T12:00:00.000Z',
+        },
+      },
+    };
+
+    const sentPayloads: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>((_url, init) => {
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      sentPayloads.push(bodyStr);
+
+      let corrected = 'Segundo parágrafo revisado.';
+      if (bodyStr.includes('Primeiro paragrafo') && bodyStr.includes('Segundo paragrafo')) {
+        corrected = 'Primeiro parágrafo revisado.\n\nSegundo parágrafo revisado.';
+      } else if (bodyStr.includes('Terceiro paragrafo')) {
+        corrected = 'Terceiro parágrafo novo.';
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { parts: [{ text: JSON.stringify({ correctedText: corrected }) }] } },
+            ],
+          }),
+          { status: 200 }
+        )
+      );
+    });
+
+    const { deps } = createDeps(consentedSettings, 'demo-key', fetchMock);
+
+    // 1ª revisão: texto multiparágrafo completo vai em 1 única requisição
+    const first = await routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'para-1',
+        text: 'Primeiro paragrafo.\n\nSegundo paragrafo.',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(first?.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 2ª revisão: mantém o 1º parágrafo já corrigido e adiciona um novo 3º parágrafo
+    const second = await routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'para-2',
+        text: 'Primeiro parágrafo revisado.\n\nTerceiro paragrafo.',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sentPayloads[1]).not.toContain('Primeiro parágrafo revisado.');
+    expect(sentPayloads[1]).toContain('Terceiro paragrafo.');
+    expect(second?.ok).toBe(true);
+    if (second && second.ok && 'correctedText' in second) {
+      expect(second.correctedText).toBe('Primeiro parágrafo revisado.\n\nTerceiro parágrafo novo.');
+    }
+  });
+
+  it('valida remetente em WARMUP e pré-aquece storage + rate limiter', async () => {
+    const { deps } = createDeps();
+
+    expect(
+      await routeRuntimeMessage(
+        { type: 'WARMUP', protocolVersion: PROTOCOL_VERSION, requestId: 'wu-bad' },
+        { id: 'outro-id', url: 'https://exemplo.com', tab: { id: 1 } },
+        deps
+      )
+    ).toBeNull();
+
+    const okRes = await routeRuntimeMessage(
+      { type: 'WARMUP', protocolVersion: PROTOCOL_VERSION, requestId: 'wu-1' },
+      trustedContentSender(),
+      deps
+    );
+    expect(okRes).toEqual({ ok: true, requestId: 'wu-1' });
+  });
+
+  it('usa cache em memória no ChromeStorageService e ChromeSessionRateLimitStore invalidando via storage.onChanged', async () => {
+    const localData: Record<string, unknown> = {
+      [STORAGE_KEYS.settings]: DEFAULT_EXTENSION_SETTINGS,
+      [STORAGE_KEYS.geminiApiKey]: 'key-inicial',
+      [STORAGE_KEYS.geminiResolvedModel]: 'gemini-2.5-flash',
+      [STORAGE_KEYS.hasSeenOnboardingTooltip]: true,
+    };
+    const sessionData: Record<string, unknown> = {
+      [STORAGE_KEYS.rateLimitTimestamps]: [1_000],
+    };
+    const listeners: Array<
+      (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void
+    > = [];
+
+    const localGetSpy = vi.fn((keys: string | string[]) => {
+      if (Array.isArray(keys)) {
+        const out: Record<string, unknown> = {};
+        for (const k of keys) {
+          out[k] = localData[k];
+        }
+        return Promise.resolve(out);
+      }
+      return Promise.resolve({ [keys]: localData[keys] });
+    });
+    const sessionGetSpy = vi.fn((key: string) => Promise.resolve({ [key]: sessionData[key] }));
+
+    const prevChrome: unknown = Reflect.get(globalThis, 'chrome');
+    Reflect.set(globalThis, 'chrome', {
+      storage: {
+        local: {
+          get: localGetSpy,
+          set: vi.fn((items: Record<string, unknown>) => {
+            Object.assign(localData, items);
+            return Promise.resolve();
+          }),
+          remove: vi.fn(() => Promise.resolve()),
+        },
+        session: {
+          get: sessionGetSpy,
+          set: vi.fn((items: Record<string, unknown>) => {
+            Object.assign(sessionData, items);
+            return Promise.resolve();
+          }),
+        },
+        onChanged: {
+          addListener: (
+            fn: (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void
+          ) => {
+            listeners.push(fn);
+          },
+          removeListener: (
+            fn: (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void
+          ) => {
+            const idx = listeners.indexOf(fn);
+            if (idx >= 0) {
+              listeners.splice(idx, 1);
+            }
+          },
+        },
+      },
+    });
+
+    try {
+      const storage = new ChromeStorageService();
+      const rateStore = new ChromeSessionRateLimitStore();
+
+      await storage.warmup();
+      expect(localGetSpy).toHaveBeenCalledTimes(1);
+
+      // Leituras repetidas vêm do cache em RAM (0 novos IPCs)
+      expect(await storage.getGeminiApiKey()).toBe('key-inicial');
+      expect(await storage.getGeminiModelId()).toBe('gemini-2.5-flash');
+      expect(await storage.hasSeenOnboardingTooltip()).toBe(true);
+      await storage.getSettings();
+      expect(localGetSpy).toHaveBeenCalledTimes(1);
+
+      // Alteração externa via onChanged invalida apenas a chave alterada
+      localData[STORAGE_KEYS.geminiApiKey] = 'key-atualizada';
+      for (const listener of listeners) {
+        listener(
+          {
+            [STORAGE_KEYS.geminiApiKey]: { oldValue: 'key-inicial', newValue: 'key-atualizada' },
+          },
+          'local'
+        );
+      }
+      expect(await storage.getGeminiApiKey()).toBe('key-atualizada');
+      expect(localGetSpy).toHaveBeenCalledTimes(2);
+
+      // Rate limit store lê 1x do session storage e reaproveita em RAM
+      expect(await rateStore.readTimestamps()).toEqual([1_000]);
+      expect(await rateStore.readTimestamps()).toEqual([1_000]);
+      expect(sessionGetSpy).toHaveBeenCalledTimes(1);
+
+      storage.dispose();
+      rateStore.dispose();
+    } finally {
+      if (prevChrome === undefined) {
+        Reflect.deleteProperty(globalThis, 'chrome');
+      } else {
+        Reflect.set(globalThis, 'chrome', prevChrome);
+      }
+    }
+  });
+
+  it('reaproveita linhas inalteradas no spellcheck incremental sem reavaliar palavras já cacheadas', async () => {
+    const isWordCorrectSpy = vi.fn((word: string) => word.toLowerCase() !== 'corrije');
+    const storage = createInMemoryStorageService(DEFAULT_EXTENSION_SETTINGS, null);
+    const spellcheckService = new SpellcheckService({
+      storage,
+      loadChecker: () => Promise.resolve({ isWordCorrect: isWordCorrectSpy }),
+    });
+
+    const firstIssues = await spellcheckService.spellcheckText({
+      text: 'Primeira linha ok.\nSegunda linha corrije.',
+      senderHostname: 'app.exemplo.com',
+    });
+    expect(firstIssues).toEqual([{ start: 33, end: 40 }]);
+    const callsAfterFirst = isWordCorrectSpy.mock.calls.length;
+
+    // Altera apenas a 2ª linha; 1ª linha vem do cache sem chamar o checker para ela
+    const secondIssues = await spellcheckService.spellcheckText({
+      text: 'Primeira linha ok.\nNova linha corrije.',
+      senderHostname: 'app.exemplo.com',
+    });
+    expect(secondIssues).toEqual([{ start: 30, end: 37 }]);
+    const deltaCalls = isWordCorrectSpy.mock.calls.length - callsAfterFirst;
+    expect(deltaCalls).toBeLessThan(callsAfterFirst);
   });
 });

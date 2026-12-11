@@ -77,16 +77,38 @@ const COMMA_RULES: readonly CaptureRule[] = [
   },
 ];
 
-const SENTENCE_LOWERCASE_START_PATTERN = /(?:^|[.!?][ \t]+|\n[ \t]*)([\p{Ll}][\p{L}]*)/gu;
+const SENTENCE_LOWERCASE_START_RULES: readonly CaptureRule[] = [
+  { pattern: /(?:^|[.!?][ \t]+|\n[ \t]*)([\p{Ll}][\p{L}]*)/gu, captureGroup: 1 },
+];
+
+export interface LocalWritingCheckOptions {
+  readonly enforceSentenceStartCase?: boolean;
+}
+
+export function hasAtLeastTwoWords(text: string): boolean {
+  WORD_COUNT_PATTERN.lastIndex = 0;
+  const first = WORD_COUNT_PATTERN.exec(text);
+  if (!first) {
+    WORD_COUNT_PATTERN.lastIndex = 0;
+    return false;
+  }
+  const second = WORD_COUNT_PATTERN.exec(text);
+  WORD_COUNT_PATTERN.lastIndex = 0;
+  return second !== null;
+}
 
 function collectExcludedRanges(text: string): TextSpan[] {
   const ranges: TextSpan[] = [];
-  const matcher = new RegExp(URL_OR_EMAIL_PATTERN.source, URL_OR_EMAIL_PATTERN.flags);
-  let match = matcher.exec(text);
+  URL_OR_EMAIL_PATTERN.lastIndex = 0;
+  let match = URL_OR_EMAIL_PATTERN.exec(text);
   while (match !== null) {
     ranges.push({ start: match.index, end: match.index + match[0].length });
-    match = matcher.exec(text);
+    if (match[0].length === 0) {
+      URL_OR_EMAIL_PATTERN.lastIndex += 1;
+    }
+    match = URL_OR_EMAIL_PATTERN.exec(text);
   }
+  URL_OR_EMAIL_PATTERN.lastIndex = 0;
   return ranges;
 }
 
@@ -122,36 +144,40 @@ function collectRuleSpans(
   target: TextSpan[]
 ): void {
   for (const rule of rules) {
-    const matcher = new RegExp(rule.pattern.source, rule.pattern.flags);
+    const matcher = rule.pattern;
+    matcher.lastIndex = 0;
     let match = matcher.exec(text);
     while (match !== null) {
       const span = resolveMatchSpan(match, rule.captureGroup);
       if (span && !overlapsAny(span, excluded)) {
         target.push(span);
       }
+      if (match[0].length === 0) {
+        matcher.lastIndex += 1;
+      }
       match = matcher.exec(text);
     }
+    matcher.lastIndex = 0;
   }
 }
 
 function collectLowercaseSentenceStarts(
   text: string,
   excluded: readonly TextSpan[],
-  target: TextSpan[]
+  target: TextSpan[],
+  enforceSentenceStartCase?: boolean
 ): void {
-  const words = text.match(WORD_COUNT_PATTERN);
-  if (!words || words.length < 2) {
+  const shouldEnforce = enforceSentenceStartCase ?? hasAtLeastTwoWords(text);
+  if (!shouldEnforce) {
     return;
   }
-  collectRuleSpans(
-    text,
-    [{ pattern: SENTENCE_LOWERCASE_START_PATTERN, captureGroup: 1 }],
-    excluded,
-    target
-  );
+  collectRuleSpans(text, SENTENCE_LOWERCASE_START_RULES, excluded, target);
 }
 
-export function findLocalTypographyAndCaseIssues(text: string): TextSpan[] {
+export function findLocalTypographyAndCaseIssues(
+  text: string,
+  options?: LocalWritingCheckOptions
+): TextSpan[] {
   if (text.trim().length === 0) {
     return [];
   }
@@ -163,13 +189,17 @@ export function findLocalTypographyAndCaseIssues(text: string): TextSpan[] {
   collectRuleSpans(text, AGREEMENT_RULES, excluded, issues);
   collectRuleSpans(text, MISSING_ACCENT_RULES, excluded, issues);
   collectRuleSpans(text, COMMA_RULES, excluded, issues);
-  collectLowercaseSentenceStarts(text, excluded, issues);
+  collectLowercaseSentenceStarts(text, excluded, issues, options?.enforceSentenceStartCase);
 
   return mergeTextSpans(issues);
 }
 
-export function findLocalWritingIssues(text: string, checker: SpellChecker): SpellcheckWordSpan[] {
+export function findLocalWritingIssues(
+  text: string,
+  checker: SpellChecker,
+  options?: LocalWritingCheckOptions
+): SpellcheckWordSpan[] {
   const spelling = findMisspelledWordSpans(text, checker);
-  const localRules = findLocalTypographyAndCaseIssues(text);
+  const localRules = findLocalTypographyAndCaseIssues(text, options);
   return mergeTextSpans([...spelling, ...localRules]);
 }

@@ -5,18 +5,24 @@ import {
   CORRECTION_HIGHLIGHT_DURATION_MS,
   MAX_TEXT_LENGTH_CHARS,
   REALTIME_SPELLCHECK_DEBOUNCE_MS,
+  WARMUP_THROTTLE_MS,
   type ColorVisionProfile,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
 import type { SpellcheckWordSpan } from '@/shared/messages';
 import { detectEligibleField, type EditableFieldElement } from '@/content/field-detector';
-import { captureFieldSnapshot, hasFieldChangedSinceSnapshot } from '@/content/field-snapshot';
+import {
+  captureFieldSnapshot,
+  hasFieldChangedSinceSnapshot,
+  isFormTextControl,
+} from '@/content/field-snapshot';
 import {
   requestMarkOnboardingSeen,
   requestOpenOptions,
   requestPublicConfig,
   requestSpellcheck,
   requestTextRevision,
+  requestWarmup,
   type RevisionSuccessData,
 } from '@/content/revision-client';
 import { applyFieldReplacement } from '@/content/text-applier';
@@ -56,6 +62,7 @@ export type TextRevisionFetcher = (
 ) => Promise<Result<RevisionSuccessData, RevisionError>>;
 
 export type SpellcheckFetcher = (text: string) => Promise<readonly SpellcheckWordSpan[]>;
+export type WarmupRequester = () => Promise<boolean>;
 
 export interface ContentScriptOptions {
   readonly doc?: Document;
@@ -65,6 +72,7 @@ export interface ContentScriptOptions {
   readonly onboardingStorage?: OnboardingStorage;
   readonly revisionFetcher?: TextRevisionFetcher;
   readonly spellcheckFetcher?: SpellcheckFetcher;
+  readonly warmupRequester?: WarmupRequester;
   readonly initialColorVisionProfile?: ColorVisionProfile;
   readonly initialRealtimeSpellcheckEnabled?: boolean;
   readonly highlightDurationMs?: number;
@@ -195,6 +203,7 @@ interface ResolvedContentRuntimeConfig {
   readonly allowLocalhostHttp: boolean;
   readonly onboardingStorage: OnboardingStorage;
   readonly spellcheckFetcher: SpellcheckFetcher;
+  readonly warmupRequester: WarmupRequester;
   readonly highlightDurationMs: number;
   readonly initialRealtimeSpellcheckEnabled: boolean;
   readonly initialColorVisionProfile: ColorVisionProfile;
@@ -207,6 +216,7 @@ function resolveContentRuntimeConfig(options: ContentScriptOptions): ResolvedCon
     allowLocalhostHttp: options.allowLocalhostHttp ?? resolveDefaultAllowLocalhost(),
     onboardingStorage: options.onboardingStorage ?? createChromeOnboardingStorage(),
     spellcheckFetcher: options.spellcheckFetcher ?? requestSpellcheck,
+    warmupRequester: options.warmupRequester ?? requestWarmup,
     highlightDurationMs: options.highlightDurationMs ?? CORRECTION_HIGHLIGHT_DURATION_MS,
     initialRealtimeSpellcheckEnabled: options.initialRealtimeSpellcheckEnabled ?? true,
     initialColorVisionProfile: options.initialColorVisionProfile ?? 'default',
@@ -220,6 +230,7 @@ class FieldUiController {
   private readonly onboardingStorage: OnboardingStorage;
   private readonly undoManager = new UndoManager();
   private readonly spellcheckFetcher: SpellcheckFetcher;
+  private readonly warmupRequester: WarmupRequester;
   private readonly highlightDurationMs: number;
   private readonly onRevisionRequested: RevisionTriggerHandler;
   private readonly onUndoRequested: (field: EditableFieldElement) => void;
@@ -236,6 +247,10 @@ class FieldUiController {
   private realtimeSpellcheckEnabled: boolean;
   private colorVisionProfile: ColorVisionProfile;
   private isApplyingChange = false;
+  private lastWarmupAtMs = 0;
+  private fieldContentVersion = 0;
+  private spellcheckedContentVersion = -1;
+  private highlightContentVersion = -1;
   private rafId: number | null = null;
   private spellcheckTimer: ReturnType<typeof setTimeout> | null = null;
   private spellcheckSeq = 0;
@@ -253,6 +268,7 @@ class FieldUiController {
     this.allowLocalhostHttp = cfg.allowLocalhostHttp;
     this.onboardingStorage = cfg.onboardingStorage;
     this.spellcheckFetcher = cfg.spellcheckFetcher;
+    this.warmupRequester = cfg.warmupRequester;
     this.highlightDurationMs = cfg.highlightDurationMs;
     this.realtimeSpellcheckEnabled = cfg.initialRealtimeSpellcheckEnabled;
     this.colorVisionProfile = cfg.initialColorVisionProfile;
@@ -287,7 +303,10 @@ class FieldUiController {
       () => {
         void this.handleTriggerDoubleClick();
       },
-      this.doc
+      this.doc,
+      () => {
+        this.handleTriggerWarmup();
+      }
     );
     const tooltip = new OnboardingTooltip(shadowHost.container, this.doc);
     const popover = this.createPopover(
@@ -316,6 +335,7 @@ class FieldUiController {
     return (field) => {
       void this.runWithApplyGuard(() => this.undoManager.undo(field)).then(() => {
         if (this.isStillActiveField(field)) {
+          this.fieldContentVersion += 1;
           this.clearCorrectionHighlights();
           this.schedulePositionUpdate();
           this.scheduleSpellcheck(field, 0);
@@ -364,7 +384,10 @@ class FieldUiController {
     this.doc.addEventListener('focusin', this.handleFocusIn, true);
     this.doc.addEventListener('focusout', this.handleFocusOut, true);
     this.doc.addEventListener('input', this.handleUserInput, true);
-    this.win.addEventListener('scroll', this.handleViewportChange, true);
+    this.win.addEventListener('scroll', this.handleViewportChange, {
+      capture: true,
+      passive: true,
+    });
     this.win.addEventListener('resize', this.handleViewportChange, { passive: true });
     getChromeStorageOnChanged()?.addListener(this.handleStorageChanged);
 
@@ -444,6 +467,7 @@ class FieldUiController {
       return;
     }
     if (event.target instanceof Node && this.activeField.contains(event.target)) {
+      this.fieldContentVersion += 1;
       if (this.triggerButton.getState() === 'success') {
         this.popover.hide();
         this.triggerButton.setState('idle');
@@ -494,6 +518,7 @@ class FieldUiController {
     const fieldChanged = this.activeField !== field;
     if (fieldChanged) {
       this.resizeObserver?.disconnect();
+      this.fieldContentVersion += 1;
       this.clearSpellcheckState();
       this.clearCorrectionHighlights();
       this.activeField = field;
@@ -530,6 +555,7 @@ class FieldUiController {
   private clearSpellcheckState(): void {
     this.clearSpellcheckTimers();
     this.spellcheckSeq += 1;
+    this.spellcheckedContentVersion = -1;
     this.lastSpellcheckedText = '';
     this.currentIssues = [];
     this.underlineOverlay.clear();
@@ -545,6 +571,7 @@ class FieldUiController {
       clearTimeout(this.highlightClearTimer);
       this.highlightClearTimer = null;
     }
+    this.highlightContentVersion = -1;
     this.activeHighlightText = '';
     this.activeHighlightSpans = [];
     this.underlineOverlay.clearHighlights();
@@ -561,8 +588,11 @@ class FieldUiController {
     }
     this.activeHighlightText = appliedText;
     this.activeHighlightSpans = spans;
+    this.highlightContentVersion = this.fieldContentVersion;
     this.underlineOverlay.setHighlightsFading(false);
-    this.underlineOverlay.renderHighlights(field, spans);
+    this.underlineOverlay.renderHighlights(field, spans, {
+      contentVersion: this.highlightContentVersion,
+    });
 
     const fadeDelay = Math.max(0, this.highlightDurationMs - 500);
     this.highlightFadeTimer = setTimeout(() => {
@@ -575,15 +605,34 @@ class FieldUiController {
     }, this.highlightDurationMs);
   }
 
-  private renderActiveHighlights(field: EditableFieldElement): void {
+  private matchesCachedTextVersion(
+    field: EditableFieldElement,
+    expectedVersion: number,
+    expectedText: string
+  ): boolean {
+    if (this.fieldContentVersion !== expectedVersion) {
+      return false;
+    }
+    if (isFormTextControl(field)) {
+      return field.value === expectedText;
+    }
+    return true;
+  }
+
+  private renderActiveHighlights(field: EditableFieldElement, fieldRect?: DOMRectReadOnly): void {
     if (this.activeHighlightSpans.length === 0) {
       return;
     }
-    if (captureFieldSnapshot(field).fullText !== this.activeHighlightText) {
+    if (
+      !this.matchesCachedTextVersion(field, this.highlightContentVersion, this.activeHighlightText)
+    ) {
       this.clearCorrectionHighlights();
       return;
     }
-    this.underlineOverlay.renderHighlights(field, this.activeHighlightSpans);
+    this.underlineOverlay.renderHighlights(field, this.activeHighlightSpans, {
+      contentVersion: this.highlightContentVersion,
+      ...(fieldRect ? { fieldRect } : {}),
+    });
   }
 
   private scheduleSpellcheck(field: EditableFieldElement, delayMs: number): void {
@@ -607,6 +656,7 @@ class FieldUiController {
     if (!this.isStillActiveField(field) || !this.realtimeSpellcheckEnabled) {
       return;
     }
+    const startedVersion = this.fieldContentVersion;
     const text = captureFieldSnapshot(field).fullText;
     if (
       text.trim().length === 0 ||
@@ -615,6 +665,7 @@ class FieldUiController {
     ) {
       this.currentIssues = [];
       this.lastSpellcheckedText = text;
+      this.spellcheckedContentVersion = startedVersion;
       this.underlineOverlay.clear();
       this.triggerButton.setIssueCount(0, this.underlineOverlay.getTheme());
       return;
@@ -624,26 +675,39 @@ class FieldUiController {
     if (seq !== this.spellcheckSeq || !this.isStillActiveField(field)) {
       return;
     }
-    if (captureFieldSnapshot(field).fullText !== text) {
+    if (
+      this.fieldContentVersion !== startedVersion ||
+      captureFieldSnapshot(field).fullText !== text
+    ) {
       return;
     }
 
     this.lastSpellcheckedText = text;
+    this.spellcheckedContentVersion = startedVersion;
     this.currentIssues = issues;
     this.renderActiveUnderlines(field);
     this.triggerButton.setIssueCount(issues.length, this.underlineOverlay.getTheme());
   }
 
-  private renderActiveUnderlines(field: EditableFieldElement): void {
+  private renderActiveUnderlines(field: EditableFieldElement, fieldRect?: DOMRectReadOnly): void {
     if (!this.realtimeSpellcheckEnabled || this.currentIssues.length === 0) {
       this.underlineOverlay.clear();
       return;
     }
-    if (captureFieldSnapshot(field).fullText !== this.lastSpellcheckedText) {
+    if (
+      !this.matchesCachedTextVersion(
+        field,
+        this.spellcheckedContentVersion,
+        this.lastSpellcheckedText
+      )
+    ) {
       this.underlineOverlay.clear();
       return;
     }
-    this.underlineOverlay.render(field, this.currentIssues);
+    this.underlineOverlay.render(field, this.currentIssues, {
+      contentVersion: this.spellcheckedContentVersion,
+      ...(fieldRect ? { fieldRect } : {}),
+    });
   }
 
   private schedulePositionUpdate(): void {
@@ -675,8 +739,8 @@ class FieldUiController {
 
     this.triggerButton.showAt(coords);
     this.popover.updatePosition(coords, this.win.innerWidth);
-    this.renderActiveUnderlines(this.activeField);
-    this.renderActiveHighlights(this.activeField);
+    this.renderActiveUnderlines(this.activeField, rect);
+    this.renderActiveHighlights(this.activeField, rect);
 
     if (!this.hasSeenTooltip && this.triggerButton.getState() === 'idle') {
       this.tooltip.show(coords, this.win.innerWidth);
@@ -689,6 +753,18 @@ class FieldUiController {
 
   private isStillActiveField(field: EditableFieldElement): boolean {
     return this.activeField === field && field.isConnected;
+  }
+
+  private handleTriggerWarmup(): void {
+    if (this.isDomainDisabled || !this.activeField?.isConnected) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastWarmupAtMs < WARMUP_THROTTLE_MS) {
+      return;
+    }
+    this.lastWarmupAtMs = now;
+    void this.warmupRequester();
   }
 
   private async handleTriggerDoubleClick(): Promise<void> {
@@ -736,6 +812,7 @@ class FieldUiController {
     outcome: RevisionOutcome,
     coords: { readonly left: number; readonly top: number; readonly size: number }
   ): void {
+    this.fieldContentVersion += 1;
     this.clearSpellcheckState();
     this.triggerButton.setState('success');
     this.popover.showSuccess(outcome.correctionCount, outcome.canUndo, coords, this.win.innerWidth);

@@ -393,4 +393,60 @@ describe('field-detector e UI em Shadow DOM', () => {
 
     cleanup();
   });
+
+  it('dispara pré-aquecimento (warmup) no pointerenter do botão com throttle e usa translate3d no scroll sem recriar SVGs', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Texto com corrije';
+    let top = 120;
+    vi.spyOn(textarea, 'getBoundingClientRect').mockImplementation(() => ({
+      x: 40,
+      y: top,
+      width: 320,
+      height: 96,
+      top,
+      right: 360,
+      bottom: top + 96,
+      left: 40,
+      toJSON: () => ({}),
+    }));
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const warmupSpy = vi.fn(() => Promise.resolve(true));
+    const spellcheckSpy = vi.fn(() => Promise.resolve([{ start: 10, end: 17 }]));
+    const computedStyleSpy = vi.spyOn(window, 'getComputedStyle');
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      warmupRequester: warmupSpy,
+      spellcheckFetcher: spellcheckSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const underlineLayer = requireHtmlElement(shadow, '[data-plain-text-underlines="true"]');
+
+    await vi.waitFor(() => {
+      expect(underlineLayer.getAttribute('data-issue-count')).toBe('1');
+    });
+
+    // Hover dispara warmup 1x e aplica throttle em hovers imediatos
+    trigger.dispatchEvent(new Event('pointerenter'));
+    trigger.dispatchEvent(new Event('pointerenter'));
+    expect(warmupSpy).toHaveBeenCalledTimes(1);
+
+    // Scroll translada a camada via GPU (translate3d) sem chamar getComputedStyle novamente
+    const styleCallsBeforeScroll = computedStyleSpy.mock.calls.length;
+    top = 60;
+    window.dispatchEvent(new Event('scroll'));
+    await vi.waitFor(() => {
+      expect(underlineLayer.style.transform).toBe('translate3d(0px, -60px, 0)');
+    });
+    expect(computedStyleSpy.mock.calls.length).toBe(styleCallsBeforeScroll);
+
+    computedStyleSpy.mockRestore();
+    cleanup();
+  });
 });

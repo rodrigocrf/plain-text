@@ -7,7 +7,14 @@ import {
   type RevisionError,
 } from '@/core/errors/app-error';
 import { detectSensitiveContent } from '@/core/security/sensitive-content';
-import { reassembleChunks, splitTextIntoChunks, type TextChunk } from '@/core/text/chunker';
+import {
+  packTextChunks,
+  reassembleChunks,
+  splitIntoCacheableUnits,
+  splitIntoParagraphs,
+  type TextChunk,
+} from '@/core/text/chunker';
+import { countCorrections } from '@/core/text/diff-counter';
 import type { SlidingWindowRateLimiter } from '@/background/rate-limiter';
 import type { StorageService } from '@/background/storage-service';
 import type { FetchLike } from '@/providers/http-client';
@@ -26,17 +33,59 @@ import {
 } from '@/shared/storage-schema';
 
 const VOLATILE_CACHE_MAX_ENTRIES = 24;
+const CHUNK_CACHE_MAX_ENTRIES = 64;
 const VOLATILE_CACHE_TTL_MS = 5 * 60 * 1_000;
 const MAX_CONCURRENT_CHUNKS = 3;
 
-interface CachedRevisionEntry {
-  readonly output: RevisionOutput;
-  readonly expiresAtMs: number;
+interface CachedChunkValue {
+  readonly correctedText: string;
+  readonly correctionCount: number;
 }
 
 interface ChunkOutcome {
   readonly chunk: TextChunk;
   readonly correctionCount: number;
+}
+
+type PlannedChunkItem =
+  | { readonly kind: 'resolved'; readonly chunk: TextChunk; readonly correctionCount: number }
+  | { readonly kind: 'pending'; readonly chunk: TextChunk };
+
+class VolatileTtlCache<T> {
+  private readonly entries = new Map<string, { readonly value: T; readonly expiresAtMs: number }>();
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+
+  constructor(maxEntries: number, ttlMs: number) {
+    this.maxEntries = maxEntries;
+    this.ttlMs = ttlMs;
+  }
+
+  public get(key: string): T | null {
+    const entry = this.entries.get(key);
+    if (!entry) {
+      return null;
+    }
+    if (Date.now() > entry.expiresAtMs) {
+      this.entries.delete(key);
+      return null;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.value;
+  }
+
+  public set(key: string, value: T): void {
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.entries.delete(oldestKey);
+      }
+    }
+    this.entries.set(key, { value, expiresAtMs: Date.now() + this.ttlMs });
+  }
 }
 
 export interface ReviseTextParams {
@@ -55,13 +104,108 @@ export interface RevisionServiceDeps {
   readonly maxRetries?: number;
 }
 
+function buildTextCacheKey(
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  text: string
+): string {
+  return `${providerId}:${language}:${text}`;
+}
+
+function cacheChunkPair(
+  cache: VolatileTtlCache<CachedChunkValue>,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  originalText: string,
+  correctedText: string,
+  correctionCount: number
+): void {
+  cache.set(buildTextCacheKey(providerId, language, originalText), {
+    correctedText,
+    correctionCount,
+  });
+  if (correctedText !== originalText) {
+    cache.set(buildTextCacheKey(providerId, language, correctedText), {
+      correctedText,
+      correctionCount: 0,
+    });
+  }
+}
+
+function seedParagraphCacheEntries(
+  cache: VolatileTtlCache<CachedChunkValue>,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  originalText: string,
+  correctedText: string
+): void {
+  const origParagraphs = splitIntoParagraphs(originalText);
+  if (origParagraphs.length <= 1) {
+    return;
+  }
+  const corrParagraphs = splitIntoParagraphs(correctedText);
+  if (corrParagraphs.length !== origParagraphs.length) {
+    return;
+  }
+  for (let i = 0; i < origParagraphs.length; i += 1) {
+    const orig = origParagraphs[i]?.text ?? '';
+    const corr = corrParagraphs[i]?.text ?? '';
+    if (orig.trim().length > 0 && corr.trim().length > 0) {
+      cacheChunkPair(cache, providerId, language, orig, corr, countCorrections(orig, corr));
+    }
+  }
+}
+
+function flushPendingUnits(pendingRun: TextChunk[], target: PlannedChunkItem[]): void {
+  if (pendingRun.length === 0) {
+    return;
+  }
+  for (const packed of packTextChunks(pendingRun, CHUNK_TARGET_CHARS)) {
+    target.push({ kind: 'pending', chunk: packed });
+  }
+  pendingRun.length = 0;
+}
+
+function planRevisionChunks(
+  text: string,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  chunkCache: VolatileTtlCache<CachedChunkValue>
+): PlannedChunkItem[] {
+  const units = splitIntoCacheableUnits(text, CHUNK_TARGET_CHARS);
+  const plan: PlannedChunkItem[] = [];
+  const pendingRun: TextChunk[] = [];
+
+  for (const unit of units) {
+    if (unit.text.trim().length === 0) {
+      flushPendingUnits(pendingRun, plan);
+      plan.push({ kind: 'resolved', chunk: unit, correctionCount: 0 });
+      continue;
+    }
+    const cached = chunkCache.get(buildTextCacheKey(providerId, language, unit.text));
+    if (cached) {
+      flushPendingUnits(pendingRun, plan);
+      plan.push({
+        kind: 'resolved',
+        chunk: { text: cached.correctedText, separatorAfter: unit.separatorAfter },
+        correctionCount: cached.correctionCount,
+      });
+      continue;
+    }
+    pendingRun.push(unit);
+  }
+  flushPendingUnits(pendingRun, plan);
+  return plan;
+}
+
 async function reviseSingleChunk(
   provider: AIProvider,
   chunk: TextChunk,
   index: number,
   totalChunks: number,
   params: ReviseTextParams,
-  signal: AbortSignal
+  signal: AbortSignal,
+  chunkCache: VolatileTtlCache<CachedChunkValue>
 ): Promise<Result<ChunkOutcome, RevisionError>> {
   if (chunk.text.trim().length === 0) {
     return ok({ chunk, correctionCount: 0 });
@@ -75,26 +219,48 @@ async function reviseSingleChunk(
   if (!res.ok) {
     return res;
   }
+  cacheChunkPair(
+    chunkCache,
+    provider.id,
+    params.language,
+    chunk.text,
+    res.value.correctedText,
+    res.value.correctionCount
+  );
+  seedParagraphCacheEntries(
+    chunkCache,
+    provider.id,
+    params.language,
+    chunk.text,
+    res.value.correctedText
+  );
   return ok({
     chunk: { text: res.value.correctedText, separatorAfter: chunk.separatorAfter },
     correctionCount: res.value.correctionCount,
   });
 }
 
-async function runChunkedRevision(
+async function resolvePendingChunks(
   provider: AIProvider,
+  pendingChunks: readonly TextChunk[],
   params: ReviseTextParams,
-  controller: AbortController
-): Promise<Result<RevisionOutput, RevisionError>> {
-  const chunks = splitTextIntoChunks(params.text, CHUNK_TARGET_CHARS);
-  const revisedChunks: TextChunk[] = [];
-  let totalCorrections = 0;
-
-  for (let offset = 0; offset < chunks.length; offset += MAX_CONCURRENT_CHUNKS) {
-    const batch = chunks.slice(offset, offset + MAX_CONCURRENT_CHUNKS);
+  controller: AbortController,
+  chunkCache: VolatileTtlCache<CachedChunkValue>
+): Promise<Result<ChunkOutcome[], RevisionError>> {
+  const outcomes: ChunkOutcome[] = [];
+  for (let offset = 0; offset < pendingChunks.length; offset += MAX_CONCURRENT_CHUNKS) {
+    const batch = pendingChunks.slice(offset, offset + MAX_CONCURRENT_CHUNKS);
     const batchResults = await Promise.all(
       batch.map((chunk, idx) =>
-        reviseSingleChunk(provider, chunk, offset + idx, chunks.length, params, controller.signal)
+        reviseSingleChunk(
+          provider,
+          chunk,
+          offset + idx,
+          pendingChunks.length,
+          params,
+          controller.signal,
+          chunkCache
+        )
       )
     );
     for (const item of batchResults) {
@@ -102,21 +268,52 @@ async function runChunkedRevision(
         controller.abort();
         return item;
       }
-      revisedChunks.push(item.value.chunk);
-      totalCorrections += item.value.correctionCount;
+      outcomes.push(item.value);
+    }
+  }
+  return ok(outcomes);
+}
+
+function assemblePlannedResult(
+  plan: readonly PlannedChunkItem[],
+  pendingOutcomes: readonly ChunkOutcome[],
+  providerId: ProviderId
+): RevisionOutput {
+  const revisedChunks: TextChunk[] = [];
+  let totalCorrections = 0;
+  let pendingIdx = 0;
+
+  for (const item of plan) {
+    if (item.kind === 'resolved') {
+      revisedChunks.push(item.chunk);
+      totalCorrections += item.correctionCount;
+      continue;
+    }
+    const outcome = pendingOutcomes[pendingIdx];
+    pendingIdx += 1;
+    if (outcome) {
+      revisedChunks.push(outcome.chunk);
+      totalCorrections += outcome.correctionCount;
     }
   }
 
-  return ok({
+  return {
     correctedText: reassembleChunks(revisedChunks),
-    providerId: provider.id,
+    providerId,
     correctionCount: totalCorrections,
-  });
+  };
 }
 
 export class RevisionService {
   private readonly deps: RevisionServiceDeps;
-  private readonly volatileCache = new Map<string, CachedRevisionEntry>();
+  private readonly volatileCache = new VolatileTtlCache<RevisionOutput>(
+    VOLATILE_CACHE_MAX_ENTRIES,
+    VOLATILE_CACHE_TTL_MS
+  );
+  private readonly chunkCache = new VolatileTtlCache<CachedChunkValue>(
+    CHUNK_CACHE_MAX_ENTRIES,
+    VOLATILE_CACHE_TTL_MS
+  );
   private readonly inFlightRevisions = new Map<
     string,
     Promise<Result<RevisionOutput, RevisionError>>
@@ -126,40 +323,50 @@ export class RevisionService {
     this.deps = deps;
   }
 
-  private buildCacheKey(providerId: ProviderId, language: SupportedLanguage, text: string): string {
-    return `${providerId}:${language}:${text}`;
+  public async warmup(): Promise<void> {
+    await Promise.all([
+      this.deps.storage.warmup ? this.deps.storage.warmup() : this.deps.storage.getSettings(),
+      this.deps.rateLimiter.warmup(),
+    ]);
   }
 
-  private readCachedRevision(key: string): RevisionOutput | null {
-    const entry = this.volatileCache.get(key);
-    if (!entry) {
-      return null;
+  private writeFullTextCache(
+    providerId: ProviderId,
+    language: SupportedLanguage,
+    originalText: string,
+    output: RevisionOutput
+  ): void {
+    this.volatileCache.set(buildTextCacheKey(providerId, language, originalText), output);
+    if (output.correctedText !== originalText) {
+      this.volatileCache.set(buildTextCacheKey(providerId, language, output.correctedText), {
+        ...output,
+        correctionCount: 0,
+      });
     }
-    if (Date.now() > entry.expiresAtMs) {
-      this.volatileCache.delete(key);
-      return null;
-    }
-    return entry.output;
-  }
-
-  private writeCachedRevision(key: string, output: RevisionOutput): void {
-    if (this.volatileCache.size >= VOLATILE_CACHE_MAX_ENTRIES) {
-      const oldestKey = this.volatileCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.volatileCache.delete(oldestKey);
-      }
-    }
-    this.volatileCache.set(key, {
-      output,
-      expiresAtMs: Date.now() + VOLATILE_CACHE_TTL_MS,
-    });
   }
 
   private async runUncachedProviderRevision(
     settings: ExtensionSettings,
-    params: ReviseTextParams,
-    cacheKey: string
+    params: ReviseTextParams
   ): Promise<Result<RevisionOutput, RevisionError>> {
+    const plan = planRevisionChunks(
+      params.text,
+      settings.activeProvider,
+      params.language,
+      this.chunkCache
+    );
+    const pendingChunks = plan
+      .filter((item): item is Extract<PlannedChunkItem, { readonly kind: 'pending' }> => {
+        return item.kind === 'pending';
+      })
+      .map((item) => item.chunk);
+
+    if (pendingChunks.length === 0) {
+      const assembled = assemblePlannedResult(plan, [], settings.activeProvider);
+      this.writeFullTextCache(settings.activeProvider, params.language, params.text, assembled);
+      return ok(assembled);
+    }
+
     const rateDecision = await this.deps.rateLimiter.tryConsume();
     if (!rateDecision.allowed) {
       return err(createRevisionError('RATE_LIMITED', true, rateDecision.retryAfterMs));
@@ -171,19 +378,28 @@ export class RevisionService {
     }
 
     const controller = new AbortController();
-    const result = await runChunkedRevision(providerResult.value, params, controller);
-    if (result.ok) {
-      this.writeCachedRevision(cacheKey, result.value);
+    const resolved = await resolvePendingChunks(
+      providerResult.value,
+      pendingChunks,
+      params,
+      controller,
+      this.chunkCache
+    );
+    if (!resolved.ok) {
+      return resolved;
     }
-    return result;
+
+    const assembled = assemblePlannedResult(plan, resolved.value, providerResult.value.id);
+    this.writeFullTextCache(settings.activeProvider, params.language, params.text, assembled);
+    return ok(assembled);
   }
 
   private executeProviderRevision(
     settings: ExtensionSettings,
     params: ReviseTextParams
   ): Promise<Result<RevisionOutput, RevisionError>> {
-    const cacheKey = this.buildCacheKey(settings.activeProvider, params.language, params.text);
-    const cached = this.readCachedRevision(cacheKey);
+    const cacheKey = buildTextCacheKey(settings.activeProvider, params.language, params.text);
+    const cached = this.volatileCache.get(cacheKey);
     if (cached) {
       return Promise.resolve(ok(cached));
     }
@@ -193,7 +409,7 @@ export class RevisionService {
       return inFlight;
     }
 
-    const promise = this.runUncachedProviderRevision(settings, params, cacheKey).finally(() => {
+    const promise = this.runUncachedProviderRevision(settings, params).finally(() => {
       this.inFlightRevisions.delete(cacheKey);
     });
     this.inFlightRevisions.set(cacheKey, promise);

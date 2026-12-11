@@ -110,6 +110,19 @@ export async function requestMarkOnboardingSeen(): Promise<boolean> {
   }
 }
 
+export async function requestWarmup(): Promise<boolean> {
+  try {
+    const raw = await sendRuntimeRequest({
+      type: 'WARMUP',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+    });
+    return isPlainRecord(raw) && raw['ok'] === true;
+  } catch {
+    return false;
+  }
+}
+
 function readBooleanOrDefault(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }

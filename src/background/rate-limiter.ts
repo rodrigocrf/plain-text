@@ -18,15 +18,61 @@ function parseTimestamps(raw: unknown): number[] {
   return raw.filter((item): item is number => typeof item === 'number' && Number.isFinite(item));
 }
 
+function getSessionStorageOnChanged(): typeof chrome.storage.onChanged | null {
+  const maybeChrome: unknown = Reflect.get(globalThis, 'chrome');
+  if (typeof maybeChrome !== 'object' || maybeChrome === null) {
+    return null;
+  }
+  const maybeStorage: unknown = Reflect.get(maybeChrome, 'storage');
+  if (typeof maybeStorage !== 'object' || maybeStorage === null) {
+    return null;
+  }
+  const maybeChanged: unknown = Reflect.get(maybeStorage, 'onChanged');
+  if (
+    typeof maybeChanged !== 'object' ||
+    maybeChanged === null ||
+    typeof Reflect.get(maybeChanged, 'addListener') !== 'function'
+  ) {
+    return null;
+  }
+  return chrome.storage.onChanged;
+}
+
 export class ChromeSessionRateLimitStore implements RateLimitStore {
+  private cachedTimestamps: readonly number[] | null = null;
+
+  constructor() {
+    getSessionStorageOnChanged()?.addListener(this.handleStorageChanged);
+  }
+
+  private readonly handleStorageChanged = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName: string
+  ): void => {
+    if (areaName === 'session' && STORAGE_KEYS.rateLimitTimestamps in changes) {
+      this.cachedTimestamps = null;
+    }
+  };
+
+  public dispose(): void {
+    getSessionStorageOnChanged()?.removeListener(this.handleStorageChanged);
+  }
+
   public async readTimestamps(): Promise<readonly number[]> {
+    if (this.cachedTimestamps !== null) {
+      return this.cachedTimestamps;
+    }
     const record = await chrome.storage.session.get(STORAGE_KEYS.rateLimitTimestamps);
-    return parseTimestamps(record[STORAGE_KEYS.rateLimitTimestamps]);
+    const parsed = parseTimestamps(record[STORAGE_KEYS.rateLimitTimestamps]);
+    this.cachedTimestamps = parsed;
+    return parsed;
   }
 
   public async writeTimestamps(timestamps: readonly number[]): Promise<void> {
+    const snapshot = [...timestamps];
+    this.cachedTimestamps = snapshot;
     await chrome.storage.session.set({
-      [STORAGE_KEYS.rateLimitTimestamps]: [...timestamps],
+      [STORAGE_KEYS.rateLimitTimestamps]: snapshot,
     });
   }
 }
@@ -62,6 +108,10 @@ export class SlidingWindowRateLimiter {
     this.maxRequests = options.maxRequests ?? RATE_LIMIT_MAX_REQUESTS;
     this.windowMs = options.windowMs ?? RATE_LIMIT_WINDOW_MS;
     this.nowFn = options.nowFn ?? Date.now;
+  }
+
+  public async warmup(): Promise<void> {
+    await this.store.readTimestamps();
   }
 
   public async tryConsume(): Promise<RateLimitDecision> {

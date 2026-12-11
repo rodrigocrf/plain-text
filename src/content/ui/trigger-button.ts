@@ -81,7 +81,12 @@ export class TriggerButton {
   private issueCount = 0;
   private lastTriggeredAtMs = 0;
 
-  constructor(parent: HTMLElement, onDoubleClick: () => void, doc: Document = document) {
+  constructor(
+    parent: HTMLElement,
+    onDoubleClick: () => void,
+    doc: Document = document,
+    onWarmup?: () => void
+  ) {
     this.doc = doc;
     this.element = doc.createElement('button');
     this.element.type = 'button';
@@ -106,6 +111,18 @@ export class TriggerButton {
     this.element.addEventListener('mousedown', (event) => {
       event.preventDefault();
     });
+
+    if (onWarmup) {
+      this.element.addEventListener(
+        'pointerenter',
+        () => {
+          if (this.state !== 'loading') {
+            onWarmup();
+          }
+        },
+        { passive: true }
+      );
+    }
 
     this.element.addEventListener('dblclick', (event) => {
       event.preventDefault();

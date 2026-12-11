@@ -104,7 +104,8 @@ export const SHADOW_STYLES = `
   position: fixed;
   inset: 0;
   pointer-events: none;
-  overflow: hidden;
+  overflow: visible;
+  will-change: transform;
 }
 
 .pt-highlight-layer {
@@ -117,14 +118,14 @@ export const SHADOW_STYLES = `
 }
 
 .pt-correction-mark {
-  position: fixed;
+  position: absolute;
   border-radius: 3px;
   box-sizing: border-box;
   pointer-events: none;
 }
 
 .pt-underline-svg {
-  position: fixed;
+  position: absolute;
   pointer-events: none;
   overflow: visible;
 }

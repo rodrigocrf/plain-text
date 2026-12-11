@@ -11,9 +11,11 @@ import type { EditableFieldElement } from '@/content/field-detector';
 import {
   collectEditableSegments,
   isFormTextControl,
+  locateEditableTextPosition,
   readContentEditableText,
   type ContentEditableSnapshot,
   type EditableSegment,
+  type EditableTextPosition,
   type FieldSnapshot,
   type FormFieldSnapshot,
 } from '@/content/field-snapshot';
@@ -325,16 +327,8 @@ function replaceRangeSafely(root: HTMLElement, range: Range, text: string): bool
   return false;
 }
 
-function locateNodePosition(
-  segments: readonly EditableSegment[],
-  globalOffset: number
-): { readonly node: Text; readonly localOffset: number } | null {
-  for (const seg of segments) {
-    if (seg.kind === 'text' && globalOffset >= seg.start && globalOffset <= seg.end) {
-      return { node: seg.node, localOffset: globalOffset - seg.start };
-    }
-  }
-  return null;
+function isResolvedPositionValid(pos: EditableTextPosition | null): pos is EditableTextPosition {
+  return pos !== null && pos.node.isConnected && pos.localOffset <= pos.node.data.length;
 }
 
 function rangeContainsExcludedNode(range: Range): boolean {
@@ -349,18 +343,25 @@ function replaceTextNodeSlice(
   endOffset: number,
   replacement: string
 ): boolean {
-  const beforeRootText = readContentEditableText(root);
-  const currentSlice = node.data.slice(startOffset, endOffset);
+  const beforeNodeData = node.data;
+  const beforeNextSibling = node.nextSibling;
+  const beforePrevSibling = node.previousSibling;
+  const currentSlice = beforeNodeData.slice(startOffset, endOffset);
   const range = root.ownerDocument.createRange();
   range.setStart(node, startOffset);
   range.setEnd(node, endOffset);
   selectRangeInWindow(root, range);
 
-  if (
-    tryExecReplaceSelection(root.ownerDocument, replacement) &&
-    (currentSlice === replacement || readContentEditableText(root) !== beforeRootText)
-  ) {
-    return true;
+  if (tryExecReplaceSelection(root.ownerDocument, replacement)) {
+    const didMutate =
+      currentSlice === replacement ||
+      !node.isConnected ||
+      node.data !== beforeNodeData ||
+      node.nextSibling !== beforeNextSibling ||
+      node.previousSibling !== beforePrevSibling;
+    if (didMutate) {
+      return true;
+    }
   }
 
   node.replaceData(startOffset, endOffset - startOffset, replacement);
@@ -368,28 +369,34 @@ function replaceTextNodeSlice(
   return false;
 }
 
-function applyHunkToRichEditable(
+function resolveHunkNodePositions(
   root: HTMLElement,
+  segments: EditableSegment[],
   hunk: TextDiffHunk
-): { readonly applied: boolean; readonly usedNativeUndo: boolean } {
-  const segments = collectEditableSegments(root);
-  const startPos = locateNodePosition(segments, hunk.start);
-  const endPos = locateNodePosition(segments, hunk.end);
-  if (!startPos || !endPos) {
-    return { applied: false, usedNativeUndo: false };
+): {
+  readonly segments: EditableSegment[];
+  readonly startPos: EditableTextPosition | null;
+  readonly endPos: EditableTextPosition | null;
+} {
+  const startPos = locateEditableTextPosition(segments, hunk.start);
+  const endPos = locateEditableTextPosition(segments, hunk.end);
+  if (isResolvedPositionValid(startPos) && isResolvedPositionValid(endPos)) {
+    return { segments, startPos, endPos };
   }
+  const refreshed = collectEditableSegments(root);
+  return {
+    segments: refreshed,
+    startPos: locateEditableTextPosition(refreshed, hunk.start),
+    endPos: locateEditableTextPosition(refreshed, hunk.end),
+  };
+}
 
-  if (startPos.node === endPos.node) {
-    const usedNativeUndo = replaceTextNodeSlice(
-      root,
-      startPos.node,
-      startPos.localOffset,
-      endPos.localOffset,
-      hunk.replacement
-    );
-    return { applied: true, usedNativeUndo };
-  }
-
+function applyCrossNodeRichHunk(
+  root: HTMLElement,
+  startPos: EditableTextPosition,
+  endPos: EditableTextPosition,
+  replacement: string
+): { readonly usedNativeUndo: boolean; readonly invalidatedSegments: boolean } {
   const range = root.ownerDocument.createRange();
   range.setStart(startPos.node, startPos.localOffset);
   range.setEnd(endPos.node, endPos.localOffset);
@@ -401,13 +408,61 @@ function applyHunkToRichEditable(
       startPos.node,
       startPos.localOffset,
       startPos.node.data.length,
-      hunk.replacement
+      replacement
     );
-    return { applied: true, usedNativeUndo };
+    return { usedNativeUndo, invalidatedSegments: !startPos.node.isConnected };
   }
 
-  const usedNativeUndo = replaceRangeSafely(root, range, hunk.replacement);
-  return { applied: true, usedNativeUndo };
+  return {
+    usedNativeUndo: replaceRangeSafely(root, range, replacement),
+    invalidatedSegments: true,
+  };
+}
+
+function applyHunkToRichEditable(
+  root: HTMLElement,
+  hunk: TextDiffHunk,
+  segments: EditableSegment[]
+): {
+  readonly applied: boolean;
+  readonly usedNativeUndo: boolean;
+  readonly segments: EditableSegment[];
+  readonly invalidatedSegments: boolean;
+} {
+  const resolved = resolveHunkNodePositions(root, segments, hunk);
+  const { startPos, endPos } = resolved;
+  if (!startPos || !endPos) {
+    return {
+      applied: false,
+      usedNativeUndo: false,
+      segments: resolved.segments,
+      invalidatedSegments: false,
+    };
+  }
+
+  if (startPos.node === endPos.node) {
+    const usedNativeUndo = replaceTextNodeSlice(
+      root,
+      startPos.node,
+      startPos.localOffset,
+      endPos.localOffset,
+      hunk.replacement
+    );
+    return {
+      applied: true,
+      usedNativeUndo,
+      segments: resolved.segments,
+      invalidatedSegments: !startPos.node.isConnected,
+    };
+  }
+
+  const cross = applyCrossNodeRichHunk(root, startPos, endPos, hunk.replacement);
+  return {
+    applied: true,
+    usedNativeUndo: cross.usedNativeUndo,
+    segments: resolved.segments,
+    invalidatedSegments: cross.invalidatedSegments,
+  };
 }
 
 function applyRichHunks(
@@ -420,16 +475,18 @@ function applyRichHunks(
     return { applied: true, usedNativeUndo: true };
   }
 
+  let segments = collectEditableSegments(root);
   let allUsedNativeUndo = true;
   for (let i = hunks.length - 1; i >= 0; i -= 1) {
     const hunk = hunks[i];
     if (!hunk) {
       continue;
     }
-    const res = applyHunkToRichEditable(root, hunk);
+    const res = applyHunkToRichEditable(root, hunk, segments);
     if (!res.applied) {
       return { applied: false, usedNativeUndo: false };
     }
+    segments = res.invalidatedSegments ? collectEditableSegments(root) : res.segments;
     allUsedNativeUndo = allUsedNativeUndo && res.usedNativeUndo;
   }
   return { applied: true, usedNativeUndo: allUsedNativeUndo };

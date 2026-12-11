@@ -8,7 +8,7 @@ import type { EditableFieldElement } from '@/content/field-detector';
 import {
   collectEditableSegments,
   isFormTextControl,
-  type EditableSegment,
+  locateEditableTextPosition,
 } from '@/content/field-snapshot';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -50,16 +50,22 @@ interface ClippedTextBox {
   readonly bottom: number;
 }
 
-function locateTextNodePosition(
-  segments: readonly EditableSegment[],
-  globalOffset: number
-): { readonly node: Text; readonly localOffset: number } | null {
-  for (const seg of segments) {
-    if (seg.kind === 'text' && globalOffset >= seg.start && globalOffset <= seg.end) {
-      return { node: seg.node, localOffset: globalOffset - seg.start };
-    }
-  }
-  return null;
+export interface OverlayRenderOptions {
+  readonly contentVersion?: number;
+  readonly fieldRect?: DOMRectReadOnly;
+}
+
+interface LayerGeometrySnapshot {
+  readonly field: EditableFieldElement;
+  readonly anchorLeft: number;
+  readonly anchorTop: number;
+  readonly width: number;
+  readonly height: number;
+  readonly scrollLeft: number;
+  readonly scrollTop: number;
+  readonly spansRef: readonly SpellcheckWordSpan[];
+  readonly profile: ColorVisionProfile;
+  readonly contentVersion: number;
 }
 
 function clipBoxToBounds(
@@ -174,10 +180,9 @@ function createHighlightMark(
   return mark;
 }
 
-function syncMirrorStyles(
+function syncMirrorComputedStyles(
   mirror: HTMLDivElement,
   field: HTMLInputElement | HTMLTextAreaElement,
-  rect: DOMRectReadOnly,
   win: Window
 ): void {
   const computed = win.getComputedStyle(field);
@@ -188,13 +193,75 @@ function syncMirrorStyles(
     }
   }
   const isTextarea = field.tagName.toLowerCase() === 'textarea';
+  mirror.style.whiteSpace = isTextarea ? 'pre-wrap' : 'pre';
+  mirror.style.wordBreak = isTextarea ? 'break-word' : 'normal';
+  mirror.style.overflowWrap = isTextarea ? 'break-word' : 'normal';
+}
+
+function syncMirrorGeometry(
+  mirror: HTMLDivElement,
+  field: HTMLInputElement | HTMLTextAreaElement,
+  rect: DOMRectReadOnly
+): void {
   mirror.style.width = `${String(rect.width)}px`;
   mirror.style.height = `${String(rect.height)}px`;
   mirror.style.left = `${String(rect.left - field.scrollLeft)}px`;
   mirror.style.top = `${String(rect.top - field.scrollTop)}px`;
-  mirror.style.whiteSpace = isTextarea ? 'pre-wrap' : 'pre';
-  mirror.style.wordBreak = isTextarea ? 'break-word' : 'normal';
-  mirror.style.overflowWrap = isTextarea ? 'break-word' : 'normal';
+}
+
+function canReuseLayerGeometry(
+  geo: LayerGeometrySnapshot | null,
+  field: EditableFieldElement,
+  fieldRect: DOMRectReadOnly,
+  spans: readonly SpellcheckWordSpan[],
+  profile: ColorVisionProfile,
+  contentVersion: number
+): geo is LayerGeometrySnapshot {
+  if (!geo) {
+    return false;
+  }
+  return (
+    geo.field === field &&
+    geo.spansRef === spans &&
+    geo.profile === profile &&
+    geo.contentVersion === contentVersion &&
+    geo.width === Math.round(fieldRect.width) &&
+    geo.height === Math.round(fieldRect.height) &&
+    geo.scrollLeft === Math.round(field.scrollLeft) &&
+    geo.scrollTop === Math.round(field.scrollTop)
+  );
+}
+
+function createLayerGeometrySnapshot(
+  field: EditableFieldElement,
+  fieldRect: DOMRectReadOnly,
+  spans: readonly SpellcheckWordSpan[],
+  profile: ColorVisionProfile,
+  contentVersion: number
+): LayerGeometrySnapshot {
+  return {
+    field,
+    anchorLeft: fieldRect.left,
+    anchorTop: fieldRect.top,
+    width: Math.round(fieldRect.width),
+    height: Math.round(fieldRect.height),
+    scrollLeft: Math.round(field.scrollLeft),
+    scrollTop: Math.round(field.scrollTop),
+    spansRef: spans,
+    profile,
+    contentVersion,
+  };
+}
+
+function applyLayerTranslation(
+  layer: HTMLDivElement,
+  geo: LayerGeometrySnapshot,
+  fieldRect: DOMRectReadOnly
+): void {
+  const dx = Math.round(fieldRect.left - geo.anchorLeft);
+  const dy = Math.round(fieldRect.top - geo.anchorTop);
+  layer.style.transform =
+    dx === 0 && dy === 0 ? '' : `translate3d(${String(dx)}px, ${String(dy)}px, 0)`;
 }
 
 export class UnderlineOverlay {
@@ -204,6 +271,11 @@ export class UnderlineOverlay {
   private readonly doc: Document;
   private readonly win: Window;
   private theme: UnderlineTheme = COLOR_VISION_THEMES.default;
+  private underlineGeo: LayerGeometrySnapshot | null = null;
+  private highlightGeo: LayerGeometrySnapshot | null = null;
+  private lastMirrorField: HTMLInputElement | HTMLTextAreaElement | null = null;
+  private lastMirrorWidth = -1;
+  private lastMirrorHeight = -1;
 
   constructor(parent: HTMLElement, doc: Document = document, win: Window = window) {
     this.doc = doc;
@@ -241,12 +313,17 @@ export class UnderlineOverlay {
   }
 
   public clear(): void {
+    this.underlineGeo = null;
+    this.lastMirrorField = null;
+    this.element.style.transform = '';
     this.element.replaceChildren();
     this.element.setAttribute('data-issue-count', '0');
     this.mirrorEl.textContent = '';
   }
 
   public clearHighlights(): void {
+    this.highlightGeo = null;
+    this.highlightLayer.style.transform = '';
     this.highlightLayer.replaceChildren();
     this.highlightLayer.removeAttribute('data-fading');
     this.highlightLayer.setAttribute('data-highlight-count', '0');
@@ -260,37 +337,93 @@ export class UnderlineOverlay {
     this.highlightLayer.removeAttribute('data-fading');
   }
 
-  public render(field: EditableFieldElement, issues: readonly SpellcheckWordSpan[]): void {
+  public render(
+    field: EditableFieldElement,
+    issues: readonly SpellcheckWordSpan[],
+    options?: OverlayRenderOptions
+  ): void {
     if (issues.length === 0 || !field.isConnected) {
       this.clear();
       return;
     }
 
-    const boxes = this.measureFieldSpanBoxes(field, issues);
+    const fieldRect = options?.fieldRect ?? field.getBoundingClientRect();
+    const contentVersion = options?.contentVersion ?? -1;
+    if (
+      canReuseLayerGeometry(
+        this.underlineGeo,
+        field,
+        fieldRect,
+        issues,
+        this.theme.profile,
+        contentVersion
+      )
+    ) {
+      applyLayerTranslation(this.element, this.underlineGeo, fieldRect);
+      return;
+    }
+
+    this.element.style.transform = '';
+    const boxes = this.measureFieldSpanBoxes(field, fieldRect, issues);
     const nodes = boxes.map((box) => createStraightUnderlineSvg(box, this.theme, this.doc));
     this.element.replaceChildren(...nodes);
     this.element.setAttribute('data-color-profile', this.theme.profile);
     this.element.setAttribute('data-issue-count', String(issues.length));
+    this.underlineGeo = createLayerGeometrySnapshot(
+      field,
+      fieldRect,
+      issues,
+      this.theme.profile,
+      contentVersion
+    );
   }
 
-  public renderHighlights(field: EditableFieldElement, spans: readonly SpellcheckWordSpan[]): void {
+  public renderHighlights(
+    field: EditableFieldElement,
+    spans: readonly SpellcheckWordSpan[],
+    options?: OverlayRenderOptions
+  ): void {
     if (spans.length === 0 || !field.isConnected) {
       this.clearHighlights();
       return;
     }
 
-    const boxes = this.measureFieldSpanBoxes(field, spans);
+    const fieldRect = options?.fieldRect ?? field.getBoundingClientRect();
+    const contentVersion = options?.contentVersion ?? -1;
+    if (
+      canReuseLayerGeometry(
+        this.highlightGeo,
+        field,
+        fieldRect,
+        spans,
+        this.theme.profile,
+        contentVersion
+      )
+    ) {
+      applyLayerTranslation(this.highlightLayer, this.highlightGeo, fieldRect);
+      return;
+    }
+
+    this.highlightLayer.style.transform = '';
+    const boxes = this.measureFieldSpanBoxes(field, fieldRect, spans);
     const nodes = boxes.map((box) => createHighlightMark(box, this.theme, this.doc));
     this.highlightLayer.replaceChildren(...nodes);
     this.highlightLayer.setAttribute('data-color-profile', this.theme.profile);
     this.highlightLayer.setAttribute('data-highlight-count', String(spans.length));
+    this.highlightGeo = createLayerGeometrySnapshot(
+      field,
+      fieldRect,
+      spans,
+      this.theme.profile,
+      contentVersion
+    );
   }
 
   private measureFieldSpanBoxes(
     field: EditableFieldElement,
+    fieldRect: DOMRectReadOnly,
     spans: readonly SpellcheckWordSpan[]
   ): ClippedTextBox[] {
-    const fieldRect = field.getBoundingClientRect();
     if (fieldRect.width <= 0 || fieldRect.height <= 0) {
       return [];
     }
@@ -308,8 +441,8 @@ export class UnderlineOverlay {
     const boxes: ClippedTextBox[] = [];
 
     for (const span of spans) {
-      const startPos = locateTextNodePosition(segments, span.start);
-      const endPos = locateTextNodePosition(segments, span.end);
+      const startPos = locateEditableTextPosition(segments, span.start);
+      const endPos = locateEditableTextPosition(segments, span.end);
       if (!startPos || !endPos) {
         continue;
       }
@@ -329,7 +462,19 @@ export class UnderlineOverlay {
     fieldRect: DOMRectReadOnly,
     spans: readonly SpellcheckWordSpan[]
   ): ClippedTextBox[] {
-    syncMirrorStyles(this.mirrorEl, field, fieldRect, this.win);
+    const roundedWidth = Math.round(fieldRect.width);
+    const roundedHeight = Math.round(fieldRect.height);
+    if (
+      this.lastMirrorField !== field ||
+      this.lastMirrorWidth !== roundedWidth ||
+      this.lastMirrorHeight !== roundedHeight
+    ) {
+      syncMirrorComputedStyles(this.mirrorEl, field, this.win);
+      this.lastMirrorField = field;
+      this.lastMirrorWidth = roundedWidth;
+      this.lastMirrorHeight = roundedHeight;
+    }
+    syncMirrorGeometry(this.mirrorEl, field, fieldRect);
     this.mirrorEl.textContent = field.value;
     const textNode = this.mirrorEl.firstChild;
     const boxes: ClippedTextBox[] = [];

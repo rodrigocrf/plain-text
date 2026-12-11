@@ -7,7 +7,7 @@ interface AffixRule {
   readonly strip: string;
   readonly add: string;
   readonly continuationFlags: string;
-  readonly condition: RegExp | null;
+  readonly conditionPattern: string | null;
   readonly crossProduct: boolean;
 }
 
@@ -170,9 +170,8 @@ function createAffixRule(
   }
   const strip = rawStrip === '0' ? '' : rawStrip;
   const { add, continuationFlags } = parseAddAndContinuation(rawAdd);
-  const condition =
-    rawCond === '.' ? null : compileRegexSafely(kind === 'SFX' ? `${rawCond}$` : `^${rawCond}`);
-  return { flag, strip, add, continuationFlags, condition, crossProduct };
+  const conditionPattern = rawCond === '.' ? null : kind === 'SFX' ? `${rawCond}$` : `^${rawCond}`;
+  return { flag, strip, add, continuationFlags, conditionPattern, crossProduct };
 }
 
 interface AffixAccumulator {
@@ -246,6 +245,22 @@ function processAffixLine(rawLine: string, acc: AffixAccumulator): void {
   }
 }
 
+function trimRangeBounds(
+  text: string,
+  start: number,
+  end: number
+): { readonly start: number; readonly end: number } {
+  let left = start;
+  let right = end;
+  while (right > left && text.charCodeAt(right - 1) <= 32) {
+    right -= 1;
+  }
+  while (left < right && text.charCodeAt(left) <= 32) {
+    left += 1;
+  }
+  return { start: left, end: right };
+}
+
 function parseAffixText(affText: string): ParsedAffixData {
   const acc: AffixAccumulator = {
     forbiddenFlag: '',
@@ -258,8 +273,18 @@ function parseAffixText(affText: string): ParsedAffixData {
     maxPfxLen: 0,
   };
 
-  for (const rawLine of affText.split(/\r?\n/)) {
-    processAffixLine(rawLine, acc);
+  let lineStart = 0;
+  const len = affText.length;
+  while (lineStart <= len) {
+    const nlIdx = affText.indexOf('\n', lineStart);
+    const lineEnd = nlIdx < 0 ? len : nlIdx;
+    if (lineEnd > lineStart) {
+      processAffixLine(affText.slice(lineStart, lineEnd), acc);
+    }
+    if (nlIdx < 0) {
+      break;
+    }
+    lineStart = nlIdx + 1;
   }
 
   return {
@@ -272,21 +297,42 @@ function parseAffixText(affText: string): ParsedAffixData {
   };
 }
 
+function insertDicEntry(
+  dicText: string,
+  start: number,
+  end: number,
+  stems: Map<string, string>
+): void {
+  const slashIdx = dicText.indexOf('/', start);
+  const hasSlash = slashIdx >= 0 && slashIdx < end;
+  const word = dicText.slice(start, hasSlash ? slashIdx : end);
+  const flags = hasSlash ? dicText.slice(slashIdx + 1, end) : '';
+  const existing = stems.get(word);
+  stems.set(word, existing !== undefined ? `${existing}${flags}` : flags);
+}
+
 function parseDicText(dicText: string): Map<string, string> {
   const stems = new Map<string, string>();
-  const lines = dicText.split(/\r?\n/);
-  const startIndex = lines.length > 0 && /^\d+$/.test((lines[0] ?? '').trim()) ? 1 : 0;
+  let lineStart = 0;
+  let isFirstLine = true;
+  const len = dicText.length;
 
-  for (let i = startIndex; i < lines.length; i += 1) {
-    const line = (lines[i] ?? '').trim();
-    if (line.length === 0) {
-      continue;
+  while (lineStart <= len) {
+    const nlIdx = dicText.indexOf('\n', lineStart);
+    const lineEnd = nlIdx < 0 ? len : nlIdx;
+    const { start, end } = trimRangeBounds(dicText, lineStart, lineEnd);
+
+    if (end > start) {
+      const skipHeader = isFirstLine && /^\d+$/.test(dicText.slice(start, end));
+      if (!skipHeader) {
+        insertDicEntry(dicText, start, end, stems);
+      }
     }
-    const slashIdx = line.indexOf('/');
-    const word = slashIdx >= 0 ? line.slice(0, slashIdx) : line;
-    const flags = slashIdx >= 0 ? line.slice(slashIdx + 1) : '';
-    const existing = stems.get(word);
-    stems.set(word, existing !== undefined ? `${existing}${flags}` : flags);
+    isFirstLine = false;
+    if (nlIdx < 0) {
+      break;
+    }
+    lineStart = nlIdx + 1;
   }
   return stems;
 }
@@ -295,6 +341,7 @@ export class HunspellChecker implements SpellChecker {
   private readonly stems: ReadonlyMap<string, string>;
   private readonly affix: ParsedAffixData;
   private readonly cache = new Map<string, boolean>();
+  private readonly conditionRegexCache = new Map<string, RegExp | null>();
 
   constructor(affText: string, dicText: string) {
     this.affix = parseAffixText(affText);
@@ -309,15 +356,32 @@ export class HunspellChecker implements SpellChecker {
 
     const cached = this.cache.get(trimmed);
     if (cached !== undefined) {
+      this.cache.delete(trimmed);
+      this.cache.set(trimmed, cached);
       return cached;
     }
 
     const result = this.evaluateWord(trimmed);
     if (this.cache.size >= MAX_LOOKUP_CACHE_SIZE) {
-      this.cache.clear();
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+      }
     }
     this.cache.set(trimmed, result);
     return result;
+  }
+
+  private matchesCondition(pattern: string | null, candidate: string): boolean {
+    if (pattern === null) {
+      return true;
+    }
+    let compiled = this.conditionRegexCache.get(pattern);
+    if (compiled === undefined) {
+      compiled = compileRegexSafely(pattern);
+      this.conditionRegexCache.set(pattern, compiled);
+    }
+    return compiled === null || compiled.test(candidate);
   }
 
   private evaluateWord(word: string): boolean {
@@ -380,7 +444,7 @@ export class HunspellChecker implements SpellChecker {
       if (requiredExtraFlag && !this.isAllowedStem(candidate, requiredExtraFlag)) {
         continue;
       }
-      if (rule.condition === null || rule.condition.test(candidate)) {
+      if (this.matchesCondition(rule.conditionPattern, candidate)) {
         return true;
       }
     }
@@ -408,12 +472,12 @@ export class HunspellChecker implements SpellChecker {
       const candidate = `${rule.strip}${rest}`;
       if (
         this.isAllowedStem(candidate, rule.flag) &&
-        (rule.condition === null || rule.condition.test(candidate))
+        this.matchesCondition(rule.conditionPattern, candidate)
       ) {
         return true;
       }
       if (rule.crossProduct && this.matchesSuffix(candidate, rule.flag)) {
-        if (rule.condition === null || rule.condition.test(candidate)) {
+        if (this.matchesCondition(rule.conditionPattern, candidate)) {
           return true;
         }
       }

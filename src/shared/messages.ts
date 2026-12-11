@@ -56,6 +56,12 @@ export interface MarkOnboardingSeenRequest {
   readonly requestId: string;
 }
 
+export interface WarmupRequest {
+  readonly type: 'WARMUP';
+  readonly protocolVersion: typeof PROTOCOL_VERSION;
+  readonly requestId: string;
+}
+
 export interface TestProviderConnectionRequest {
   readonly type: 'TEST_PROVIDER_CONNECTION';
   readonly protocolVersion: typeof PROTOCOL_VERSION;
@@ -68,7 +74,8 @@ export type ContentRuntimeRequest =
   | SpellcheckTextRequest
   | GetPublicConfigRequest
   | OpenOptionsRequest
-  | MarkOnboardingSeenRequest;
+  | MarkOnboardingSeenRequest
+  | WarmupRequest;
 
 export type OptionsRuntimeRequest = TestProviderConnectionRequest;
 
@@ -181,6 +188,20 @@ function parseTextRequestPayload<T extends 'REVISE_TEXT' | 'SPELLCHECK_TEXT'>(
   });
 }
 
+type SimpleContentRequestType =
+  'GET_PUBLIC_CONFIG' | 'OPEN_OPTIONS' | 'MARK_ONBOARDING_SEEN' | 'WARMUP';
+
+const SIMPLE_CONTENT_REQUEST_TYPES = new Set<string>([
+  'GET_PUBLIC_CONFIG',
+  'OPEN_OPTIONS',
+  'MARK_ONBOARDING_SEEN',
+  'WARMUP',
+]);
+
+function isSimpleContentRequestType(value: string): value is SimpleContentRequestType {
+  return SIMPLE_CONTENT_REQUEST_TYPES.has(value);
+}
+
 export function parseContentRuntimeRequest(
   raw: unknown
 ): Result<ContentRuntimeRequest, RevisionError> {
@@ -200,7 +221,7 @@ export function parseContentRuntimeRequest(
   if (type === 'SPELLCHECK_TEXT') {
     return parseTextRequestPayload('SPELLCHECK_TEXT', requestId, record, true);
   }
-  if (type === 'GET_PUBLIC_CONFIG' || type === 'OPEN_OPTIONS' || type === 'MARK_ONBOARDING_SEEN') {
+  if (isSimpleContentRequestType(type)) {
     return ok({ type, protocolVersion: PROTOCOL_VERSION, requestId });
   }
 

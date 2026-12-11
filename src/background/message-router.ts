@@ -150,6 +150,17 @@ async function handleReviseText(
   };
 }
 
+async function handleSpellcheckText(
+  req: Extract<ContentRuntimeRequest, { readonly type: 'SPELLCHECK_TEXT' }>,
+  senderHostname: string,
+  deps: MessageRouterDeps
+): Promise<SpellcheckTextResponse> {
+  const issues = deps.spellcheckService
+    ? await deps.spellcheckService.spellcheckText({ text: req.text, senderHostname })
+    : [];
+  return { ok: true, requestId: req.requestId, issues };
+}
+
 async function handleContentMessage(
   rawMsg: unknown,
   senderHostname: string,
@@ -161,6 +172,10 @@ async function handleContentMessage(
   }
 
   const req = parsed.value;
+  if (req.type === 'WARMUP') {
+    await deps.revisionService.warmup();
+    return { ok: true, requestId: req.requestId };
+  }
   if (req.type === 'OPEN_OPTIONS') {
     await deps.openOptionsPage();
     return { ok: true, requestId: req.requestId };
@@ -173,10 +188,7 @@ async function handleContentMessage(
     return handleGetPublicConfig(req.requestId, senderHostname, deps);
   }
   if (req.type === 'SPELLCHECK_TEXT') {
-    const issues = deps.spellcheckService
-      ? await deps.spellcheckService.spellcheckText({ text: req.text, senderHostname })
-      : [];
-    return { ok: true, requestId: req.requestId, issues };
+    return handleSpellcheckText(req, senderHostname, deps);
   }
 
   return handleReviseText(req, senderHostname, deps);

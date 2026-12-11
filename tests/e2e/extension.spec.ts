@@ -160,7 +160,9 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
       const bodyText = route.request().postData() ?? '';
       let corrected = 'Nós vamos amanhã cedo.';
       if (bodyText.includes('Eles gosta muito de cafe')) {
-        corrected = 'Nós vamos amanhã cedo.\n\nEles gostam muito de café.';
+        corrected = bodyText.includes('Nos vai amanha cedo')
+          ? 'Nós vamos amanhã cedo.\n\nEles gostam muito de café.'
+          : 'Eles gostam muito de café.';
       } else if (bodyText.includes('A jente foi ontem')) {
         corrected = 'A gente foi ontem.';
       }

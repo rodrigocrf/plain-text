@@ -127,6 +127,58 @@ function walkEditableNode(node: Node, root: HTMLElement, state: SegmentCollector
   }
 }
 
+export interface EditableTextPosition {
+  readonly node: Text;
+  readonly localOffset: number;
+}
+
+function resolveSegmentTextPosition(
+  segments: readonly EditableSegment[],
+  index: number,
+  globalOffset: number
+): EditableTextPosition | null {
+  const seg = segments[index];
+  if (!seg) {
+    return null;
+  }
+  if (seg.kind === 'text') {
+    return { node: seg.node, localOffset: globalOffset - seg.start };
+  }
+  const prev = segments[index - 1];
+  if (prev?.kind === 'text' && globalOffset === prev.end) {
+    return { node: prev.node, localOffset: prev.end - prev.start };
+  }
+  const next = segments[index + 1];
+  if (next?.kind === 'text' && globalOffset === next.start) {
+    return { node: next.node, localOffset: 0 };
+  }
+  return null;
+}
+
+export function locateEditableTextPosition(
+  segments: readonly EditableSegment[],
+  globalOffset: number
+): EditableTextPosition | null {
+  let low = 0;
+  let high = segments.length - 1;
+
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const seg = segments[mid];
+    if (!seg) {
+      break;
+    }
+    if (globalOffset < seg.start) {
+      high = mid - 1;
+    } else if (globalOffset > seg.end) {
+      low = mid + 1;
+    } else {
+      return resolveSegmentTextPosition(segments, mid, globalOffset);
+    }
+  }
+  return null;
+}
+
 export function collectEditableSegments(root: HTMLElement): EditableSegment[] {
   const state: SegmentCollectorState = { segments: [], offset: 0, lastBlock: null };
   walkEditableNode(root, root, state);

@@ -7,6 +7,8 @@ const IGNORED_SPAN_PATTERN =
 const WORD_TOKEN_PATTERN = /[\p{L}\p{N}]+(?:[-'][\p{L}\p{N}]+)*/gu;
 const HAS_DIGIT_PATTERN = /\d/;
 const UPPERCASE_ACRONYM_PATTERN = /^[\p{Lu}]{2,6}$/u;
+const SENTENCE_BOUNDARY_CHAR_PATTERN = /[.!?:;\n\r([{"'“‘—–-]/;
+const WHITESPACE_CHAR_PATTERN = /\s/;
 const MAX_ISSUES_PER_CHECK = 150;
 
 interface TextRange {
@@ -16,12 +18,16 @@ interface TextRange {
 
 function collectIgnoredRanges(text: string): TextRange[] {
   const ranges: TextRange[] = [];
-  const matcher = new RegExp(IGNORED_SPAN_PATTERN.source, IGNORED_SPAN_PATTERN.flags);
-  let match = matcher.exec(text);
+  IGNORED_SPAN_PATTERN.lastIndex = 0;
+  let match = IGNORED_SPAN_PATTERN.exec(text);
   while (match !== null) {
     ranges.push({ start: match.index, end: match.index + match[0].length });
-    match = matcher.exec(text);
+    if (match[0].length === 0) {
+      IGNORED_SPAN_PATTERN.lastIndex += 1;
+    }
+    match = IGNORED_SPAN_PATTERN.exec(text);
   }
+  IGNORED_SPAN_PATTERN.lastIndex = 0;
   return ranges;
 }
 
@@ -32,6 +38,18 @@ function isInsideRanges(start: number, end: number, ranges: readonly TextRange[]
     }
   }
   return false;
+}
+
+function findPreviousNonWhitespaceChar(text: string, start: number): string | null {
+  let idx = start - 1;
+  while (idx >= 0) {
+    const ch = text[idx] ?? '';
+    if (!WHITESPACE_CHAR_PATTERN.test(ch)) {
+      return ch;
+    }
+    idx -= 1;
+  }
+  return null;
 }
 
 function isMidSentenceProperNoun(text: string, token: string, start: number): boolean {
@@ -48,13 +66,8 @@ function isMidSentenceProperNoun(text: string, token: string, start: number): bo
     return false;
   }
 
-  const before = text.slice(0, start);
-  const trimmedBefore = before.trimEnd();
-  if (trimmedBefore.length === 0) {
-    return false;
-  }
-  const lastChar = trimmedBefore[trimmedBefore.length - 1] ?? '';
-  return !/[.!?:;\n\r([{"'“‘—–-]/.test(lastChar);
+  const prevChar = findPreviousNonWhitespaceChar(text, start);
+  return prevChar !== null && !SENTENCE_BOUNDARY_CHAR_PATTERN.test(prevChar);
 }
 
 function shouldSkipToken(text: string, token: string, start: number): boolean {
@@ -77,9 +90,9 @@ export function findMisspelledWordSpans(text: string, checker: SpellChecker): Sp
 
   const ignoredRanges = collectIgnoredRanges(text);
   const issues: SpellcheckWordSpan[] = [];
-  const matcher = new RegExp(WORD_TOKEN_PATTERN.source, WORD_TOKEN_PATTERN.flags);
+  WORD_TOKEN_PATTERN.lastIndex = 0;
 
-  let match = matcher.exec(text);
+  let match = WORD_TOKEN_PATTERN.exec(text);
   while (match !== null) {
     const token = match[0];
     const start = match.index;
@@ -95,8 +108,12 @@ export function findMisspelledWordSpans(text: string, checker: SpellChecker): Sp
         break;
       }
     }
-    match = matcher.exec(text);
+    if (token.length === 0) {
+      WORD_TOKEN_PATTERN.lastIndex += 1;
+    }
+    match = WORD_TOKEN_PATTERN.exec(text);
   }
+  WORD_TOKEN_PATTERN.lastIndex = 0;
 
   return issues;
 }
