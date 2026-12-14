@@ -77,4 +77,49 @@ describe('computeTextDiffHunks', () => {
     const commaErrors = computeErrorSpansFromDiff(commaOrig, commaCorr);
     expect(commaErrors.map((s) => commaOrig.slice(s.start, s.end))).toEqual(['testes']);
   });
+
+  it('expande pontuação substituída/removida e mantém paridade exata no caso real de ponto e vírgula e vírgulas', () => {
+    const original =
+      'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.';
+    const corrected =
+      'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.';
+
+    const errorSpans = computeErrorSpansFromDiff(original, corrected);
+    expect(errorSpans.map((s) => original.slice(s.start, s.end))).toEqual([
+      'paralelos,',
+      'e',
+      'consequentimente',
+    ]);
+
+    const correctedSpans = computeCorrectedSpansFromDiff(original, corrected);
+    expect(correctedSpans.map((s) => corrected.slice(s.start, s.end))).toEqual([
+      'paralelos;',
+      'e,',
+      'consequentemente,',
+    ]);
+
+    // Remoção de vírgula proibida ancora na palavra anterior com a vírgula visível
+    const badCommaOrig = 'O sistema, parou ontem.';
+    const badCommaCorr = 'O sistema parou ontem.';
+    const badCommaErrors = computeErrorSpansFromDiff(badCommaOrig, badCommaCorr);
+    expect(badCommaErrors.map((s) => badCommaOrig.slice(s.start, s.end))).toEqual(['sistema,']);
+  });
+
+  it('mantém precisão por linha e recorte de prefixo/sufixo em textos longos acima de 280 tokens', () => {
+    const filler = 'Esta frase longa está escrita corretamente sem nenhum problema. ';
+    const p1Orig = `Inicio com corrije. ${filler.repeat(20).trim()}`;
+    const p1Corr = `Início com corrige. ${filler.repeat(20).trim()}`;
+    const p2Orig = `${filler.repeat(20).trim()} Fim com obijetivu.`;
+    const p2Corr = `${filler.repeat(20).trim()} Fim com objetivo.`;
+
+    const fullOrig = `${p1Orig}\n\n${p2Orig}`;
+    const fullCorr = `${p1Corr}\n\n${p2Corr}`;
+
+    const errorSpans = computeErrorSpansFromDiff(fullOrig, fullCorr);
+    expect(errorSpans.map((s) => fullOrig.slice(s.start, s.end))).toEqual([
+      'Inicio',
+      'corrije',
+      'obijetivu',
+    ]);
+  });
 });

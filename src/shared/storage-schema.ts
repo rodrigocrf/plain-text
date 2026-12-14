@@ -27,6 +27,7 @@ export interface ExtensionSettings {
   readonly disabledDomains: readonly string[];
   readonly consents: Readonly<Partial<Record<ProviderId, ProviderConsentRecord>>>;
   readonly realtimeSpellcheckEnabled: boolean;
+  readonly realtimeAiPreviewEnabled: boolean;
   readonly colorVisionProfile: ColorVisionProfile;
 }
 
@@ -36,6 +37,7 @@ export interface PublicConfig {
   readonly isDomainDisabled: boolean;
   readonly hasSeenOnboardingTooltip: boolean;
   readonly realtimeSpellcheckEnabled: boolean;
+  readonly realtimeAiPreviewEnabled: boolean;
   readonly colorVisionProfile: ColorVisionProfile;
 }
 
@@ -51,6 +53,7 @@ export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
   disabledDomains: [],
   consents: {},
   realtimeSpellcheckEnabled: true,
+  realtimeAiPreviewEnabled: true,
   colorVisionProfile: 'default',
 };
 
@@ -151,6 +154,10 @@ export function parseExtensionSettings(raw: unknown): ExtensionSettings {
     typeof raw['realtimeSpellcheckEnabled'] === 'boolean'
       ? raw['realtimeSpellcheckEnabled']
       : DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled;
+  const realtimeAiPreviewEnabled =
+    typeof raw['realtimeAiPreviewEnabled'] === 'boolean'
+      ? raw['realtimeAiPreviewEnabled']
+      : DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled;
   const colorVisionProfile = isColorVisionProfile(raw['colorVisionProfile'])
     ? raw['colorVisionProfile']
     : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile;
@@ -161,6 +168,7 @@ export function parseExtensionSettings(raw: unknown): ExtensionSettings {
     disabledDomains: parseDisabledDomains(raw['disabledDomains']),
     consents: parseConsentsMap(raw['consents']),
     realtimeSpellcheckEnabled,
+    realtimeAiPreviewEnabled,
     colorVisionProfile,
   };
 }

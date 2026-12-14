@@ -147,6 +147,7 @@ describe('messages, message-router e revision-service', () => {
         isDomainDisabled: true,
         hasSeenOnboardingTooltip: false,
         realtimeSpellcheckEnabled: true,
+        realtimeAiPreviewEnabled: true,
         colorVisionProfile: 'default',
       },
     });
@@ -713,5 +714,283 @@ describe('messages, message-router e revision-service', () => {
     expect(secondIssues).toEqual([{ start: 30, end: 37 }]);
     const deltaCalls = isWordCorrectSpy.mock.calls.length - callsAfterFirst;
     expect(deltaCalls).toBeLessThan(callsAfterFirst);
+  });
+
+  it('executa PREVIEW_REVISION respeitando LGPD/configuração, retorna todos os spans de erro e reaproveita cache no REVISE_TEXT', async () => {
+    const original =
+      'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.';
+    const corrected =
+      'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.';
+
+    const fetchSpy = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { parts: [{ text: JSON.stringify({ correctedText: corrected }) }] } },
+            ],
+          }),
+          { status: 200 }
+        )
+      )
+    );
+
+    // Sem consentimento -> skip silencioso sem chamada de rede
+    const { deps: noConsentDeps } = createDeps(DEFAULT_EXTENSION_SETTINGS, 'demo-key', fetchSpy);
+    const skippedNoConsent = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-no-consent',
+        text: original,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      noConsentDeps
+    );
+    expect(skippedNoConsent).toEqual({
+      ok: true,
+      requestId: 'pv-no-consent',
+      issues: [],
+      source: 'skipped',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Com consentimento mas realtimeAiPreviewEnabled=false -> skip silencioso sem rede
+    const offlineOnlySettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      realtimeAiPreviewEnabled: false,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-14T12:00:00.000Z',
+        },
+      },
+    };
+    const { deps: offlineOnlyDeps } = createDeps(offlineOnlySettings, 'demo-key', fetchSpy);
+    const skippedDisabled = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-disabled',
+        text: original,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      offlineOnlyDeps
+    );
+    expect(skippedDisabled).toEqual({
+      ok: true,
+      requestId: 'pv-disabled',
+      issues: [],
+      source: 'skipped',
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Com consentimento + opção ativa -> chama IA 1x, retorna todos os 3 spans e nunca vaza correctedText
+    const consentedSettings: ExtensionSettings = {
+      ...offlineOnlySettings,
+      realtimeAiPreviewEnabled: true,
+    };
+    const { deps } = createDeps(consentedSettings, 'demo-key', fetchSpy);
+    const previewRes = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-ok',
+        text: original,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(previewRes?.ok).toBe(true);
+    if (previewRes && previewRes.ok && 'source' in previewRes) {
+      expect(previewRes.source).toBe('ai');
+      expect(previewRes.issues.map((s) => original.slice(s.start, s.end))).toEqual([
+        'paralelos,',
+        'e',
+        'consequentimente',
+      ]);
+      expect('correctedText' in previewRes).toBe(false);
+    }
+
+    // Duplo clique subsequente (REVISE_TEXT) para o mesmo texto acerta o cache em RAM com 0 novas chamadas HTTP
+    const applyRes = await routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'rev-cached',
+        text: original,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(applyRes?.ok).toBe(true);
+    if (applyRes && applyRes.ok && 'correctedText' in applyRes) {
+      expect(applyRes.correctedText).toBe(corrected);
+    }
+  });
+
+  it('aborta pré-análise obsoleta da mesma aba ao receber texto mais recente', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-14T12:00:00.000Z',
+        },
+      },
+    };
+
+    const signals: AbortSignal[] = [];
+    const fetchAbortable = vi.fn<typeof fetch>((_url, init) => {
+      const signal = init?.signal;
+      if (signal) {
+        signals.push(signal);
+      }
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      if (bodyStr.includes('Primeiro rascunho')) {
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { parts: [{ text: '{"correctedText":"Segundo rascunho corrigido."}' }] } },
+            ],
+          }),
+          { status: 200 }
+        )
+      );
+    });
+
+    const { deps } = createDeps(consentedSettings, 'demo-key', fetchAbortable);
+    const firstPreview = routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-old',
+        text: 'Primeiro rascunho com erro',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    await vi.waitFor(() => {
+      expect(signals.length).toBe(1);
+    });
+
+    // Nova pré-análise na mesma aba deve cancelar a requisição anterior imediatamente
+    const secondPreview = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-new',
+        text: 'Segundo rascunho com erro',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    const firstResult = await firstPreview;
+    expect(signals[0]?.aborted).toBe(true);
+    expect(firstResult).toEqual({
+      ok: true,
+      requestId: 'pv-old',
+      issues: [],
+      source: 'skipped',
+      retryAfterMs: 15_000,
+    });
+    expect(secondPreview?.ok).toBe(true);
+  });
+
+  it('reserva cota do rate limiter para REVISE_TEXT explícito quando pré-análises atingem o teto brando', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-14T12:00:00.000Z',
+        },
+      },
+    };
+
+    const fastFetch = vi.fn<typeof fetch>((_url, init) => {
+      const body = typeof init?.body === 'string' ? init.body : '';
+      const match = /Texto numero (\d+)/.exec(body);
+      const n = match?.[1] ?? '0';
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: JSON.stringify({ correctedText: `Texto número ${n}.` }) }],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+      );
+    });
+
+    const { deps: quotaDeps } = createDeps(consentedSettings, 'demo-key', fastFetch, 15);
+    for (let i = 1; i <= 10; i += 1) {
+      const res = await routeRuntimeMessage(
+        {
+          type: 'PREVIEW_REVISION',
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: `q-pv-${String(i)}`,
+          text: `Texto numero ${String(i)}`,
+          language: 'pt-BR',
+        },
+        trustedContentSender(),
+        quotaDeps
+      );
+      expect(res && res.ok && 'source' in res ? res.source : null).toBe('ai');
+    }
+
+    const eleventhPreview = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'q-pv-11',
+        text: 'Texto numero 11',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      quotaDeps
+    );
+    expect(eleventhPreview?.ok).toBe(true);
+    if (eleventhPreview && eleventhPreview.ok && 'source' in eleventhPreview) {
+      expect(eleventhPreview.source).toBe('skipped');
+      expect(eleventhPreview.retryAfterMs).toBeGreaterThan(0);
+    }
+
+    // Duplo clique explícito ainda possui 5 vagas reservadas e consegue revisar normalmente
+    const explicitRevise = await routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'q-rev-explicit',
+        text: 'Texto numero 11',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      quotaDeps
+    );
+    expect(explicitRevise?.ok).toBe(true);
   });
 });

@@ -474,7 +474,7 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     expect(externalNetworkCalls).toBe(0);
   });
 
-  test('sublinha concordância, vírgula, acento e ortografia 100% offline ao digitar e aplica marca-texto daltônico após duplo clique', async ({
+  test('exibe todos os erros da IA antes do clique via pré-análise, aplica instantaneamente do cache e respeita modo somente offline', async ({
     context,
     extensionId,
     fixtureUrl,
@@ -492,10 +492,15 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
       }
 
       generateCalls += 1;
+      const bodyText = route.request().postData() ?? '';
+      const corrected = bodyText.includes('cartuchos paralelos')
+        ? 'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
+        : 'Testando essa joça, nós vamos todos amanhã juntos.';
+
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: buildGeminiSuccessResponse('Testando essa joça, nós vamos todos amanhã juntos.'),
+        body: buildGeminiSuccessResponse(corrected),
       });
     });
 
@@ -511,27 +516,50 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
 
     const textarea = page.locator('#plain-textarea');
     const trigger = getShadowTrigger(page);
+    const popover = getShadowPopover(page);
     const underlineLayer = page.locator('plain-text-host >> [data-plain-text-underlines="true"]');
     const highlightLayer = page.locator('plain-text-host >> [data-plain-text-highlights="true"]');
     const badge = page.locator('plain-text-host >> [data-plain-text-badge="true"]');
 
     await textarea.click();
-    await textarea.fill('testando essa josa nos vai tudo amanha junto.');
+    await textarea.fill(
+      'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.'
+    );
 
-    // Motor offline sublinha 4 erros (testando, josa, nos vai, amanha) com ZERO chamadas de rede
-    await expect(underlineLayer).toHaveAttribute('data-issue-count', '4', { timeout: 6_000 });
-    await expect(badge).toHaveText('4');
-    expect(generateCalls).toBe(0);
+    // Após pausa, a pré-análise por IA mostra TODOS os 3 ajustes (paralelos,, e, consequentimente) antes do clique
+    await expect(underlineLayer).toHaveAttribute('data-issue-count', '3', { timeout: 6_000 });
+    await expect(badge).toHaveText('3');
+    expect(generateCalls).toBe(1);
 
-    // Duplo clique aciona IA uma única vez e aplica marca-texto âmbar (protanopia) nos trechos corrigidos
+    // Duplo clique aplica instantaneamente do cache (0 novas chamadas HTTP) e exibe contagem idêntica (3 correções)
     await trigger.dblclick();
     await expect(trigger).toHaveAttribute('data-state', 'success');
-    await expect(textarea).toHaveValue('Testando essa joça, nós vamos todos amanhã juntos.');
+    await expect(textarea).toHaveValue(
+      'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
+    );
+    await expect(popover).toContainText('3 correções');
     expect(generateCalls).toBe(1);
 
     await expect(highlightLayer).toHaveAttribute('data-color-profile', 'protanopia');
     const firstMark = highlightLayer.locator('.pt-correction-mark').first();
     await expect(firstMark).toBeVisible();
     await expect(firstMark).toHaveAttribute('data-highlight-border', '#d97706');
+
+    // Desativando a pré-análise por IA nas Configurações, volta ao modo 100% offline ao digitar (0 chamadas antes do clique)
+    await optionsPage.bringToFront();
+    await optionsPage.locator('#realtime-ai-preview-toggle').uncheck();
+    await page.bringToFront();
+
+    await textarea.click();
+    await textarea.fill('testando essa josa nos vai tudo amanha junto.');
+    await expect(underlineLayer).toHaveAttribute('data-issue-count', '4', { timeout: 6_000 });
+    await expect(badge).toHaveText('4');
+    await page.waitForTimeout(1_400);
+    expect(generateCalls).toBe(1);
+
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(textarea).toHaveValue('Testando essa joça, nós vamos todos amanhã juntos.');
+    expect(generateCalls).toBe(2);
   });
 });

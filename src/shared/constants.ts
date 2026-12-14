@@ -7,19 +7,25 @@ export const CHUNK_TARGET_CHARS = 2_000;
 export const MAX_REQUEST_ID_LENGTH = 64;
 
 export const REQUEST_TIMEOUT_MS = 12_000;
+export const REALTIME_AI_PREVIEW_TIMEOUT_MS = 8_000;
 export const RETRY_BASE_DELAY_MS = 600;
 export const MAX_RETRY_ATTEMPTS = 2;
 
 export const RATE_LIMIT_MAX_REQUESTS = 15;
+export const PREVIEW_RATE_LIMIT_MAX_REQUESTS = 10;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 
 export const DOUBLE_CLICK_DEBOUNCE_MS = 300;
 export const REALTIME_SPELLCHECK_DEBOUNCE_MS = 220;
+export const REALTIME_AI_PREVIEW_DEBOUNCE_MS = 1_100;
+export const REALTIME_AI_PREVIEW_FOCUS_DELAY_MS = 650;
+export const REALTIME_AI_PREVIEW_MIN_CHARS = 4;
+export const PREVIEW_ERROR_BACKOFF_MS = 15_000;
 export const WARMUP_THROTTLE_MS = 20_000;
 export const CORRECTION_HIGHLIGHT_DURATION_MS = 4_500;
 export const UNDO_TOAST_DURATION_MS = 8_000;
 
-export const LGPD_CONSENT_VERSION = '2026-12-09-v1';
+export const LGPD_CONSENT_VERSION = '2026-12-14-v2';
 
 export type ProviderId = 'gemini' | 'chrome-builtin';
 export type SupportedLanguage = typeof SUPPORTED_LANGUAGE;

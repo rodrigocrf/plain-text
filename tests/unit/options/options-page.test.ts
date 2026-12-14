@@ -10,6 +10,7 @@ import {
   withActiveProvider,
   withColorVisionProfile,
   withGrantedConsent,
+  withRealtimeAiPreview,
   withRealtimeSpellcheck,
   withRevokedConsent,
 } from '@/options/options-store';
@@ -67,7 +68,10 @@ describe('options-store e página de opções', () => {
     const toggledOff = withRealtimeSpellcheck(removed, false);
     expect(toggledOff.realtimeSpellcheckEnabled).toBe(false);
 
-    const deuteranopia = withColorVisionProfile(toggledOff, 'deuteranopia');
+    const aiPreviewOff = withRealtimeAiPreview(toggledOff, false);
+    expect(aiPreviewOff.realtimeAiPreviewEnabled).toBe(false);
+
+    const deuteranopia = withColorVisionProfile(aiPreviewOff, 'deuteranopia');
     expect(deuteranopia.colorVisionProfile).toBe('deuteranopia');
   });
 
@@ -162,20 +166,30 @@ describe('options-store e página de opções', () => {
     });
   });
 
-  it('alterna verificação em tempo real offline e modos de daltonismo atualizando pré-visualização de sublinhado reto e marca-texto', async () => {
+  it('alterna verificação em tempo real, pré-análise por IA e modos de daltonismo atualizando pré-visualização de sublinhado reto e marca-texto', async () => {
     const store = createInMemoryOptionsStore(DEFAULT_EXTENSION_SETTINGS, false);
     await initializeOptionsPage({ doc: document, store });
 
     const toggle = getRequiredEl('realtime-spellcheck-toggle', HTMLInputElement);
+    const aiPreviewToggle = getRequiredEl('realtime-ai-preview-toggle', HTMLInputElement);
     const select = getRequiredEl('color-vision-select', HTMLSelectElement);
     const desc = getRequiredEl('color-vision-description', HTMLElement);
     const preview1 = getRequiredEl('underline-preview-word-1', HTMLElement);
     const highlight1 = getRequiredEl('highlight-preview-word-1', HTMLElement);
 
     expect(toggle.checked).toBe(true);
+    expect(aiPreviewToggle.checked).toBe(true);
+    expect(aiPreviewToggle.disabled).toBe(false);
     expect(select.value).toBe('default');
     expect(preview1.style.textDecorationStyle).toBe('solid');
     expect(highlight1.getAttribute('data-color-profile')).toBe('default');
+
+    aiPreviewToggle.checked = false;
+    aiPreviewToggle.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.realtimeAiPreviewEnabled).toBe(false);
+    });
 
     select.value = 'protanopia';
     select.dispatchEvent(new Event('change', { bubbles: true }));
@@ -196,6 +210,7 @@ describe('options-store e página de opções', () => {
     toggle.dispatchEvent(new Event('change', { bubbles: true }));
     await vi.waitFor(() => {
       expect(select.disabled).toBe(true);
+      expect(aiPreviewToggle.disabled).toBe(true);
     });
   });
 });

@@ -114,13 +114,17 @@ export class SlidingWindowRateLimiter {
     await this.store.readTimestamps();
   }
 
-  public async tryConsume(): Promise<RateLimitDecision> {
+  public async tryConsume(options?: { readonly maxRequests?: number }): Promise<RateLimitDecision> {
     const now = this.nowFn();
     const cutoff = now - this.windowMs;
     const stored = await this.store.readTimestamps();
     const recent = stored.filter((ts) => ts > cutoff && ts <= now).sort((a, b) => a - b);
+    const effectiveMax = Math.max(
+      1,
+      Math.min(this.maxRequests, options?.maxRequests ?? this.maxRequests)
+    );
 
-    if (recent.length >= this.maxRequests) {
+    if (recent.length >= effectiveMax) {
       const oldest = recent[0] ?? now;
       const retryAfterMs = Math.max(MIN_RETRY_AFTER_MS, oldest + this.windowMs - now);
       await this.store.writeTimestamps(recent);

@@ -13,6 +13,7 @@ import {
   withActiveProvider,
   withColorVisionProfile,
   withGrantedConsent,
+  withRealtimeAiPreview,
   withRealtimeSpellcheck,
   withRevokedConsent,
   type OptionsStore,
@@ -52,6 +53,7 @@ interface OptionsElements {
   readonly acceptGeminiBtn: HTMLButtonElement;
   readonly revokeGeminiBtn: HTMLButtonElement;
   readonly realtimeSpellcheckToggle: HTMLInputElement;
+  readonly realtimeAiPreviewToggle: HTMLInputElement;
   readonly colorVisionSelect: HTMLSelectElement;
   readonly colorVisionDescription: HTMLElement;
   readonly previewWord1: HTMLElement;
@@ -86,6 +88,7 @@ function queryOptionsElements(doc: Document): OptionsElements {
     acceptGeminiBtn: getEl(doc, 'accept-consent-gemini', HTMLButtonElement),
     revokeGeminiBtn: getEl(doc, 'revoke-consent-gemini', HTMLButtonElement),
     realtimeSpellcheckToggle: getEl(doc, 'realtime-spellcheck-toggle', HTMLInputElement),
+    realtimeAiPreviewToggle: getEl(doc, 'realtime-ai-preview-toggle', HTMLInputElement),
     colorVisionSelect: getEl(doc, 'color-vision-select', HTMLSelectElement),
     colorVisionDescription: getEl(doc, 'color-vision-description', HTMLElement),
     previewWord1: getEl(doc, 'underline-preview-word-1', HTMLElement),
@@ -165,6 +168,9 @@ class OptionsController {
     this.els.realtimeSpellcheckToggle.addEventListener('change', () => {
       void this.handleRealtimeToggle(this.els.realtimeSpellcheckToggle.checked);
     });
+    this.els.realtimeAiPreviewToggle.addEventListener('change', () => {
+      void this.handleRealtimeAiPreviewToggle(this.els.realtimeAiPreviewToggle.checked);
+    });
     this.els.colorVisionSelect.addEventListener('change', () => {
       const value = this.els.colorVisionSelect.value;
       if (isColorVisionProfile(value)) {
@@ -203,6 +209,8 @@ class OptionsController {
 
   private renderAccessibilityControls(): void {
     this.els.realtimeSpellcheckToggle.checked = this.settings.realtimeSpellcheckEnabled;
+    this.els.realtimeAiPreviewToggle.checked = this.settings.realtimeAiPreviewEnabled;
+    this.els.realtimeAiPreviewToggle.disabled = !this.settings.realtimeSpellcheckEnabled;
     this.els.colorVisionSelect.value = this.settings.colorVisionProfile;
     this.els.colorVisionSelect.disabled = !this.settings.realtimeSpellcheckEnabled;
 
@@ -356,6 +364,14 @@ class OptionsController {
     const message = enabled
       ? 'Sublinhado em tempo real ativado.'
       : 'Sublinhado em tempo real desativado.';
+    await this.persistSettings(next, message);
+  }
+
+  private async handleRealtimeAiPreviewToggle(enabled: boolean): Promise<void> {
+    const next = withRealtimeAiPreview(this.settings, enabled);
+    const message = enabled
+      ? 'Pré-análise completa por IA ao pausar digitação ativada.'
+      : 'Pré-análise por IA desativada (sublinhado somente offline).';
     await this.persistSettings(next, message);
   }
 

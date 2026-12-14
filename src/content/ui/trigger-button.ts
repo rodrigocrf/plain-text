@@ -79,6 +79,7 @@ export class TriggerButton {
   private readonly badgeEl: HTMLSpanElement;
   private state: TriggerVisualState = 'idle';
   private issueCount = 0;
+  private analyzing = false;
   private lastTriggeredAtMs = 0;
 
   constructor(
@@ -153,9 +154,25 @@ export class TriggerButton {
     this.state = nextState;
     this.element.setAttribute('data-state', nextState);
     this.element.setAttribute('aria-busy', nextState === 'loading' ? 'true' : 'false');
+    if (nextState !== 'idle') {
+      this.setAnalyzing(false);
+    }
     this.iconSlot.replaceChildren(createStateIcon(nextState, this.doc));
     this.syncBadgeVisibility();
     this.syncAriaLabel();
+  }
+
+  public setAnalyzing(analyzing: boolean): void {
+    const next = analyzing && this.state === 'idle';
+    if (this.analyzing === next) {
+      return;
+    }
+    this.analyzing = next;
+    if (next) {
+      this.element.setAttribute('data-analyzing', 'true');
+      return;
+    }
+    this.element.removeAttribute('data-analyzing');
   }
 
   public setIssueCount(count: number, theme: UnderlineTheme): void {
@@ -174,8 +191,7 @@ export class TriggerButton {
 
   private syncAriaLabel(): void {
     if (this.state === 'idle' && this.issueCount > 0) {
-      const plural =
-        this.issueCount === 1 ? 'possível erro ortográfico' : 'possíveis erros ortográficos';
+      const plural = this.issueCount === 1 ? 'possível ajuste' : 'possíveis ajustes';
       this.element.setAttribute(
         'aria-label',
         `Plain Text: ${String(this.issueCount)} ${plural} — dê dois cliques para revisar`

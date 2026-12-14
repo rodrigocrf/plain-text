@@ -26,7 +26,8 @@ Avaliação da documentação oficial atual:
 3. **Defesa em profundidade na integração:**
    - Validação de saída (`validateModelOutput`) rejeita JSON malformado, respostas vazias, proporção de tamanho anômala (`> max(1.5x, len + 120)` ou `< 0.4x`), prefixos conversacionais não presentes na entrada, HTML/scripts/markdown inesperados e vazamento do delimitador.
    - Timeout de `12_000 ms` via `AbortController`; retry com backoff exponencial e jitter (máx. 2 tentativas) **apenas para HTTP 429 e 5xx**.
-   - Rate limiter local (janela deslizante persistida em `chrome.storage.session`) com teto conservador (15 req/min por padrão) para respeitar cotas gratuitas e sobreviver à suspensão do Service Worker.
+   - Rate limiter local (janela deslizante persistida em `chrome.storage.session`) com teto conservador (15 req/min para revisões explícitas e teto brando de 10 req/min para pré-análises em segundo plano, reservando cota para o duplo clique) para respeitar cotas gratuitas e sobreviver à suspensão do Service Worker.
+   - Pré-análise em tempo real por IA (opcional, configurável em Opções, ativa apenas com consentimento vigente): após pausa de ~1,1 s na digitação, consulta o `RevisionService` via `PREVIEW_REVISION` (com `AbortController` por aba cancelando rascunhos superados, `maxRetries: 0`, timeout de 8 s e compartilhamento do cache volátil em RAM + coalescência _single-flight_ com `REVISE_TEXT`), retornando apenas os spans de erro (`computeErrorSpansFromDiff`) para paridade total entre sublinhado/badge e a correção aplicada.
    - Textos longos: limite máximo total de `10_000` caracteres (`MAX_TEXT_LENGTH_CHARS`), com divisão em blocos por parágrafo (`CHUNK_TARGET_CHARS = 2_000`) preservando separadores originais.
 4. **Consentimento LGPD obrigatório:**
    - Antes do primeiro envio ao Gemini, o usuário precisa aceitar consentimento explícito (gravado com `consentVersion` e `acceptedAt` em `chrome.storage.local`).
@@ -41,4 +42,4 @@ Avaliação da documentação oficial atual:
 
 - **Positivas:** Qualidade semântica, ortográfica, de concordância e pontuação consistente em `pt-BR`; redução da superfície de permissões (`host_permissions` restrito a 1 única origem HTTPS); zero segredos no repositório/bundle; proteção contra prompt injection e vazamento de logs.
 - **Negativas / Riscos aceitos:** Exige chave BYOK do Google AI Studio para revisão no MVP; no Gemini Free Tier, dados enviados estão sujeitos aos termos de _Unpaid Services_ do Google.
-- **Mitigações:** Aviso LGPD explícito e revogável, filtro local de campos sensíveis e de conteúdo sensível colado (chaves/cartões) antes de sair do navegador, e ausência de envio automático ao digitar (apenas sob duplo clique explícito).
+- **Mitigações:** Aviso LGPD explícito e revogável (atualizado para `2026-12-14-v2` detalhando o duplo clique e a pré-análise opcional por IA após pausa), filtro local de campos sensíveis e de conteúdo sensível colado (chaves/cartões) antes de sair do navegador, e interruptor dedicado nas Configurações para restringir o sublinhado em tempo real ao modo 100% offline.

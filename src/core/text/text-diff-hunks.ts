@@ -12,6 +12,8 @@ interface PositionedToken {
 
 const SEGMENT_PATTERN = /[\p{L}\p{N}]+|\s+|[^\s\p{L}\p{N}]+/gu;
 const MAX_DP_TOKENS = 280;
+const WORD_CHAR_PATTERN = /[\p{L}\p{N}]/u;
+const PUNCTUATION_CHAR_PATTERN = /[^\s\p{L}\p{N}]/u;
 
 function tokenizeWithOffsets(text: string): PositionedToken[] {
   const tokens: PositionedToken[] = [];
@@ -141,20 +143,126 @@ function hunksFromMatchedPairs(
   return hunks;
 }
 
-export function computeTextDiffHunks(original: string, corrected: string): TextDiffHunk[] {
+function countCommonEdgeTokens(
+  a: readonly PositionedToken[],
+  b: readonly PositionedToken[]
+): { readonly prefix: number; readonly suffix: number } {
+  const minLen = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < minLen && a[prefix]?.value === b[prefix]?.value) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix]?.value === b[b.length - 1 - suffix]?.value
+  ) {
+    suffix += 1;
+  }
+  return { prefix, suffix };
+}
+
+function shiftHunks(hunks: readonly TextDiffHunk[], offset: number): TextDiffHunk[] {
+  if (offset === 0) {
+    return [...hunks];
+  }
+  return hunks.map((h) => ({
+    start: h.start + offset,
+    end: h.end + offset,
+    replacement: h.replacement,
+  }));
+}
+
+function resolveSliceBounds(
+  tokens: readonly PositionedToken[],
+  midTokens: readonly PositionedToken[],
+  prefix: number
+): TextSpan {
+  const firstMid = midTokens[0];
+  const lastMid = midTokens[midTokens.length - 1];
+  if (firstMid && lastMid) {
+    return { start: firstMid.start, end: lastMid.end };
+  }
+  const anchor = prefix > 0 ? (tokens[prefix - 1]?.end ?? 0) : 0;
+  return { start: anchor, end: anchor };
+}
+
+function combineEdgeAndMidPairs(
+  aLength: number,
+  bLength: number,
+  prefix: number,
+  suffix: number,
+  midPairs: readonly (readonly [number, number])[]
+): Array<readonly [number, number]> {
+  const allPairs: Array<readonly [number, number]> = [];
+  for (let i = 0; i < prefix; i += 1) {
+    allPairs.push([i, i]);
+  }
+  for (const [ai, bj] of midPairs) {
+    allPairs.push([prefix + ai, prefix + bj]);
+  }
+  for (let s = suffix; s > 0; s -= 1) {
+    allPairs.push([aLength - s, bLength - s]);
+  }
+  return allPairs;
+}
+
+function computeSingleBlockDiffHunks(original: string, corrected: string): TextDiffHunk[] {
   if (original === corrected) {
     return [];
   }
 
   const a = tokenizeWithOffsets(original);
   const b = tokenizeWithOffsets(corrected);
-  if (a.length === 0 || b.length === 0 || a.length > MAX_DP_TOKENS || b.length > MAX_DP_TOKENS) {
+  if (a.length === 0 || b.length === 0) {
     return buildFallbackTrimmedHunk(original, corrected);
   }
 
-  const table = buildLcsTable(a, b);
-  const pairs = collectMatchedPairs(a, b, table);
-  return hunksFromMatchedPairs(original, corrected, a, b, pairs);
+  const { prefix, suffix } = countCommonEdgeTokens(a, b);
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+
+  if (aMid.length > MAX_DP_TOKENS || bMid.length > MAX_DP_TOKENS) {
+    const origBounds = resolveSliceBounds(a, aMid, prefix);
+    const corrBounds = resolveSliceBounds(b, bMid, prefix);
+    const sliceHunks = buildFallbackTrimmedHunk(
+      original.slice(origBounds.start, origBounds.end),
+      corrected.slice(corrBounds.start, corrBounds.end)
+    );
+    return shiftHunks(sliceHunks, origBounds.start);
+  }
+
+  const table = buildLcsTable(aMid, bMid);
+  const midPairs = collectMatchedPairs(aMid, bMid, table);
+  const allPairs = combineEdgeAndMidPairs(a.length, b.length, prefix, suffix, midPairs);
+  return hunksFromMatchedPairs(original, corrected, a, b, allPairs);
+}
+
+export function computeTextDiffHunks(original: string, corrected: string): TextDiffHunk[] {
+  if (original === corrected) {
+    return [];
+  }
+
+  if (original.includes('\n') && corrected.includes('\n')) {
+    const origLines = original.split('\n');
+    const corrLines = corrected.split('\n');
+    if (origLines.length === corrLines.length) {
+      const combined: TextDiffHunk[] = [];
+      let offset = 0;
+      for (let i = 0; i < origLines.length; i += 1) {
+        const origLine = origLines[i] ?? '';
+        const corrLine = corrLines[i] ?? '';
+        if (origLine !== corrLine) {
+          combined.push(...shiftHunks(computeSingleBlockDiffHunks(origLine, corrLine), offset));
+        }
+        offset += origLine.length + 1;
+      }
+      return combined;
+    }
+  }
+
+  return computeSingleBlockDiffHunks(original, corrected);
 }
 
 export interface TextSpan {
@@ -162,10 +270,12 @@ export interface TextSpan {
   readonly end: number;
 }
 
-const WORD_CHAR_PATTERN = /[\p{L}\p{N}]/u;
-
 function isWordCharAt(text: string, index: number): boolean {
   return WORD_CHAR_PATTERN.test(text[index] ?? '');
+}
+
+function isPunctuationCharAt(text: string, index: number): boolean {
+  return PUNCTUATION_CHAR_PATTERN.test(text[index] ?? '');
 }
 
 function findWordBefore(text: string, pos: number): TextSpan | null {
@@ -199,6 +309,52 @@ function expandZeroWidthSpan(text: string, pos: number): TextSpan | null {
   return findWordBefore(text, pos) ?? findWordAfter(text, pos);
 }
 
+function expandPunctuationSpan(text: string, start: number, end: number): TextSpan {
+  // Expande pontuação colada a uma palavra (ex.: "paralelos," ou "sistema,") para visibilidade clara
+  let scanLeft = start;
+  while (scanLeft > 0 && isPunctuationCharAt(text, scanLeft - 1)) {
+    scanLeft -= 1;
+  }
+  if (scanLeft > 0 && isWordCharAt(text, scanLeft - 1)) {
+    const prevWord = findWordBefore(text, scanLeft);
+    if (prevWord) {
+      return { start: prevWord.start, end };
+    }
+  }
+  if (end < text.length && isWordCharAt(text, end)) {
+    const nextWord = findWordAfter(text, end);
+    if (nextWord) {
+      return { start, end: nextWord.end };
+    }
+  }
+  return { start, end };
+}
+
+function expandSpaceBeforePunctuation(text: string, start: number, end: number): TextSpan {
+  if (end >= text.length || !isPunctuationCharAt(text, end)) {
+    return { start, end };
+  }
+  let scanRight = end;
+  while (scanRight < text.length && isPunctuationCharAt(text, scanRight)) {
+    scanRight += 1;
+  }
+  return { start, end: scanRight };
+}
+
+function expandNarrowSymbolSpan(text: string, start: number, end: number): TextSpan {
+  const slice = text.slice(start, end);
+  if (WORD_CHAR_PATTERN.test(slice)) {
+    return { start, end };
+  }
+  if (PUNCTUATION_CHAR_PATTERN.test(slice)) {
+    return expandPunctuationSpan(text, start, end);
+  }
+  if (slice.trim().length === 0) {
+    return expandSpaceBeforePunctuation(text, start, end);
+  }
+  return { start, end };
+}
+
 export function mergeTextSpans(spans: readonly TextSpan[]): TextSpan[] {
   if (spans.length <= 1) {
     return spans.filter((s) => s.end > s.start);
@@ -225,7 +381,7 @@ export function computeErrorSpansFromDiff(original: string, corrected: string): 
 
   for (const hunk of hunks) {
     if (hunk.end > hunk.start) {
-      rawSpans.push({ start: hunk.start, end: hunk.end });
+      rawSpans.push(expandNarrowSymbolSpan(original, hunk.start, hunk.end));
     } else {
       const anchored = expandZeroWidthSpan(original, hunk.start);
       if (anchored) {
@@ -246,7 +402,7 @@ function trimHighlightBounds(text: string, start: number, end: number): TextSpan
     e -= 1;
   }
   if (e > s) {
-    return { start: s, end: e };
+    return expandNarrowSymbolSpan(text, s, e);
   }
   return end > start ? { start, end } : null;
 }

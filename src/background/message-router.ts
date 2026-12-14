@@ -9,6 +9,7 @@ import {
   parseOptionsRuntimeRequest,
   type AckResponse,
   type ContentRuntimeRequest,
+  type PreviewRevisionResponse,
   type PublicConfigResponse,
   type ReviseTextResponse,
   type SpellcheckTextResponse,
@@ -16,7 +17,11 @@ import {
 import { hasActiveConsent, isHostnameDisabled } from '@/shared/storage-schema';
 
 export type RouterResponse =
-  ReviseTextResponse | SpellcheckTextResponse | PublicConfigResponse | AckResponse;
+  | ReviseTextResponse
+  | PreviewRevisionResponse
+  | SpellcheckTextResponse
+  | PublicConfigResponse
+  | AckResponse;
 
 export interface MessageSenderInfo {
   readonly id?: string | undefined;
@@ -120,6 +125,7 @@ async function handleGetPublicConfig(
       isDomainDisabled: isHostnameDisabled(senderHostname, settings.disabledDomains),
       hasSeenOnboardingTooltip,
       realtimeSpellcheckEnabled: settings.realtimeSpellcheckEnabled,
+      realtimeAiPreviewEnabled: settings.realtimeAiPreviewEnabled,
       colorVisionProfile: settings.colorVisionProfile,
     },
   };
@@ -150,6 +156,29 @@ async function handleReviseText(
   };
 }
 
+async function handlePreviewRevision(
+  req: Extract<ContentRuntimeRequest, { readonly type: 'PREVIEW_REVISION' }>,
+  senderHostname: string,
+  senderTabId: number | undefined,
+  deps: MessageRouterDeps
+): Promise<PreviewRevisionResponse> {
+  const outcome = await deps.revisionService.previewRevision({
+    requestId: req.requestId,
+    text: req.text,
+    language: req.language,
+    senderHostname,
+    ...(senderTabId !== undefined ? { senderTabId } : {}),
+  });
+
+  return {
+    ok: true,
+    requestId: req.requestId,
+    issues: outcome.issues,
+    source: outcome.source,
+    ...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
+  };
+}
+
 async function handleSpellcheckText(
   req: Extract<ContentRuntimeRequest, { readonly type: 'SPELLCHECK_TEXT' }>,
   senderHostname: string,
@@ -164,6 +193,7 @@ async function handleSpellcheckText(
 async function handleContentMessage(
   rawMsg: unknown,
   senderHostname: string,
+  senderTabId: number | undefined,
   deps: MessageRouterDeps
 ): Promise<RouterResponse> {
   const parsed = parseContentRuntimeRequest(rawMsg);
@@ -190,6 +220,9 @@ async function handleContentMessage(
   if (req.type === 'SPELLCHECK_TEXT') {
     return handleSpellcheckText(req, senderHostname, deps);
   }
+  if (req.type === 'PREVIEW_REVISION') {
+    return handlePreviewRevision(req, senderHostname, senderTabId, deps);
+  }
 
   return handleReviseText(req, senderHostname, deps);
 }
@@ -210,7 +243,7 @@ export async function routeRuntimeMessage(
 
   const senderHostname = parseSenderUrl(sender.url)?.hostname ?? '';
   try {
-    return await handleContentMessage(rawMsg, senderHostname, deps);
+    return await handleContentMessage(rawMsg, senderHostname, sender.tab?.id, deps);
   } catch {
     logSafe('error', { event: 'message_router_unhandled_error' });
     return {

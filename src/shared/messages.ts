@@ -33,6 +33,14 @@ export interface SpellcheckTextRequest {
   readonly language: SupportedLanguage;
 }
 
+export interface PreviewRevisionRequest {
+  readonly type: 'PREVIEW_REVISION';
+  readonly protocolVersion: typeof PROTOCOL_VERSION;
+  readonly requestId: string;
+  readonly text: string;
+  readonly language: SupportedLanguage;
+}
+
 export interface SpellcheckWordSpan {
   readonly start: number;
   readonly end: number;
@@ -71,6 +79,7 @@ export interface TestProviderConnectionRequest {
 
 export type ContentRuntimeRequest =
   | ReviseTextRequest
+  | PreviewRevisionRequest
   | SpellcheckTextRequest
   | GetPublicConfigRequest
   | OpenOptionsRequest
@@ -98,6 +107,22 @@ export type SpellcheckTextResponse =
       readonly ok: true;
       readonly requestId: string;
       readonly issues: readonly SpellcheckWordSpan[];
+    }
+  | {
+      readonly ok: false;
+      readonly requestId: string;
+      readonly error: RevisionError;
+    };
+
+export type PreviewRevisionSource = 'ai' | 'skipped';
+
+export type PreviewRevisionResponse =
+  | {
+      readonly ok: true;
+      readonly requestId: string;
+      readonly issues: readonly SpellcheckWordSpan[];
+      readonly source: PreviewRevisionSource;
+      readonly retryAfterMs?: number;
     }
   | {
       readonly ok: false;
@@ -153,7 +178,7 @@ function hasForbiddenContentKeys(record: Record<string, unknown>): boolean {
   return Object.keys(record).some((key) => FORBIDDEN_CONTENT_KEYS.has(key));
 }
 
-function parseTextRequestPayload<T extends 'REVISE_TEXT' | 'SPELLCHECK_TEXT'>(
+function parseTextRequestPayload<T extends 'REVISE_TEXT' | 'PREVIEW_REVISION' | 'SPELLCHECK_TEXT'>(
   type: T,
   requestId: string,
   record: Record<string, unknown>,
@@ -217,6 +242,9 @@ export function parseContentRuntimeRequest(
 
   if (type === 'REVISE_TEXT') {
     return parseTextRequestPayload('REVISE_TEXT', requestId, record, false);
+  }
+  if (type === 'PREVIEW_REVISION') {
+    return parseTextRequestPayload('PREVIEW_REVISION', requestId, record, false);
   }
   if (type === 'SPELLCHECK_TEXT') {
     return parseTextRequestPayload('SPELLCHECK_TEXT', requestId, record, true);

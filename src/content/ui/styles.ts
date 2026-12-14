@@ -54,6 +54,20 @@ export const SHADOW_STYLES = `
   cursor: progress;
 }
 
+.pt-trigger[data-state='idle'][data-analyzing='true'] {
+  animation: pt-preview-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes pt-preview-pulse {
+  0%,
+  100% {
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.28);
+  }
+}
+
 .pt-trigger[data-state='success'] {
   color: #15803d;
   background: #f0fdf4;

@@ -15,17 +15,23 @@ import {
   type TextChunk,
 } from '@/core/text/chunker';
 import { countCorrections } from '@/core/text/diff-counter';
+import { computeErrorSpansFromDiff } from '@/core/text/text-diff-hunks';
 import type { SlidingWindowRateLimiter } from '@/background/rate-limiter';
 import type { StorageService } from '@/background/storage-service';
 import type { FetchLike } from '@/providers/http-client';
 import { createAIProvider } from '@/providers/provider-registry';
 import {
   CHUNK_TARGET_CHARS,
+  PREVIEW_ERROR_BACKOFF_MS,
+  PREVIEW_RATE_LIMIT_MAX_REQUESTS,
+  REALTIME_AI_PREVIEW_MIN_CHARS,
+  REALTIME_AI_PREVIEW_TIMEOUT_MS,
   REQUEST_TIMEOUT_MS,
   type ProviderId,
   type SupportedLanguage,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
+import type { PreviewRevisionSource, SpellcheckWordSpan } from '@/shared/messages';
 import {
   hasActiveConsent,
   isHostnameDisabled,
@@ -93,6 +99,32 @@ export interface ReviseTextParams {
   readonly text: string;
   readonly language: SupportedLanguage;
   readonly senderHostname: string;
+}
+
+export interface PreviewRevisionParams extends ReviseTextParams {
+  readonly senderTabId?: number;
+}
+
+export interface PreviewRevisionOutcome {
+  readonly source: PreviewRevisionSource;
+  readonly issues: readonly SpellcheckWordSpan[];
+  readonly retryAfterMs?: number;
+}
+
+interface InFlightRevisionEntry {
+  readonly promise: Promise<Result<RevisionOutput, RevisionError>>;
+  readonly controller: AbortController;
+  isExplicit: boolean;
+}
+
+interface ProviderRunOptions {
+  readonly isPreview: boolean;
+  readonly controller: AbortController;
+}
+
+interface ProviderBuildOverrides {
+  readonly timeoutMs?: number;
+  readonly maxRetries?: number;
 }
 
 export interface RevisionServiceDeps {
@@ -314,9 +346,10 @@ export class RevisionService {
     CHUNK_CACHE_MAX_ENTRIES,
     VOLATILE_CACHE_TTL_MS
   );
-  private readonly inFlightRevisions = new Map<
-    string,
-    Promise<Result<RevisionOutput, RevisionError>>
+  private readonly inFlightRevisions = new Map<string, InFlightRevisionEntry>();
+  private readonly tabPreviewControllers = new Map<
+    number,
+    { readonly cacheKey: string; readonly entry: InFlightRevisionEntry }
   >();
 
   constructor(deps: RevisionServiceDeps) {
@@ -345,9 +378,47 @@ export class RevisionService {
     }
   }
 
+  private abortSupersededTabPreview(tabId: number | undefined, nextCacheKey: string): void {
+    if (tabId === undefined) {
+      return;
+    }
+    const previous = this.tabPreviewControllers.get(tabId);
+    if (!previous || previous.cacheKey === nextCacheKey) {
+      return;
+    }
+    if (!previous.entry.isExplicit) {
+      previous.entry.controller.abort();
+    }
+    this.tabPreviewControllers.delete(tabId);
+  }
+
+  private extractPendingChunks(plan: readonly PlannedChunkItem[]): TextChunk[] {
+    const pending: TextChunk[] = [];
+    for (const item of plan) {
+      if (item.kind === 'pending') {
+        pending.push(item.chunk);
+      }
+    }
+    return pending;
+  }
+
+  private resolveProviderBuildOverrides(isPreview: boolean): ProviderBuildOverrides | undefined {
+    if (!isPreview) {
+      return undefined;
+    }
+    return {
+      maxRetries: 0,
+      timeoutMs: Math.min(
+        this.deps.timeoutMs ?? REQUEST_TIMEOUT_MS,
+        REALTIME_AI_PREVIEW_TIMEOUT_MS
+      ),
+    };
+  }
+
   private async runUncachedProviderRevision(
     settings: ExtensionSettings,
-    params: ReviseTextParams
+    params: ReviseTextParams,
+    options: ProviderRunOptions
   ): Promise<Result<RevisionOutput, RevisionError>> {
     const plan = planRevisionChunks(
       params.text,
@@ -355,11 +426,7 @@ export class RevisionService {
       params.language,
       this.chunkCache
     );
-    const pendingChunks = plan
-      .filter((item): item is Extract<PlannedChunkItem, { readonly kind: 'pending' }> => {
-        return item.kind === 'pending';
-      })
-      .map((item) => item.chunk);
+    const pendingChunks = this.extractPendingChunks(plan);
 
     if (pendingChunks.length === 0) {
       const assembled = assemblePlannedResult(plan, [], settings.activeProvider);
@@ -367,22 +434,26 @@ export class RevisionService {
       return ok(assembled);
     }
 
-    const rateDecision = await this.deps.rateLimiter.tryConsume();
+    const rateDecision = await this.deps.rateLimiter.tryConsume(
+      options.isPreview ? { maxRequests: PREVIEW_RATE_LIMIT_MAX_REQUESTS } : undefined
+    );
     if (!rateDecision.allowed) {
       return err(createRevisionError('RATE_LIMITED', true, rateDecision.retryAfterMs));
     }
 
-    const providerResult = await this.buildProvider(settings.activeProvider);
+    const providerResult = await this.buildProvider(
+      settings.activeProvider,
+      this.resolveProviderBuildOverrides(options.isPreview)
+    );
     if (!providerResult.ok) {
       return providerResult;
     }
 
-    const controller = new AbortController();
     const resolved = await resolvePendingChunks(
       providerResult.value,
       pendingChunks,
       params,
-      controller,
+      options.controller,
       this.chunkCache
     );
     if (!resolved.ok) {
@@ -394,26 +465,68 @@ export class RevisionService {
     return ok(assembled);
   }
 
-  private executeProviderRevision(
+  private startTrackedRevision(
+    cacheKey: string,
     settings: ExtensionSettings,
-    params: ReviseTextParams
+    params: ReviseTextParams,
+    isPreview: boolean,
+    senderTabId?: number
+  ): InFlightRevisionEntry {
+    const controller = new AbortController();
+    const promise = this.runUncachedProviderRevision(settings, params, {
+      isPreview,
+      controller,
+    }).finally(() => {
+      const current = this.inFlightRevisions.get(cacheKey);
+      if (current?.controller === controller) {
+        this.inFlightRevisions.delete(cacheKey);
+      }
+      if (senderTabId !== undefined) {
+        const tracked = this.tabPreviewControllers.get(senderTabId);
+        if (tracked?.entry.controller === controller) {
+          this.tabPreviewControllers.delete(senderTabId);
+        }
+      }
+    });
+
+    const entry: InFlightRevisionEntry = { promise, controller, isExplicit: !isPreview };
+    this.inFlightRevisions.set(cacheKey, entry);
+    if (isPreview && senderTabId !== undefined) {
+      this.tabPreviewControllers.set(senderTabId, { cacheKey, entry });
+    }
+    return entry;
+  }
+
+  private async executeProviderRevision(
+    settings: ExtensionSettings,
+    params: ReviseTextParams,
+    isPreview: boolean,
+    senderTabId?: number
   ): Promise<Result<RevisionOutput, RevisionError>> {
     const cacheKey = buildTextCacheKey(settings.activeProvider, params.language, params.text);
     const cached = this.volatileCache.get(cacheKey);
     if (cached) {
-      return Promise.resolve(ok(cached));
+      return ok(cached);
+    }
+
+    if (isPreview) {
+      this.abortSupersededTabPreview(senderTabId, cacheKey);
     }
 
     const inFlight = this.inFlightRevisions.get(cacheKey);
     if (inFlight) {
-      return inFlight;
+      if (!isPreview) {
+        inFlight.isExplicit = true;
+      }
+      const joined = await inFlight.promise;
+      if (joined.ok || isPreview) {
+        return joined;
+      }
+      // Se um preview coalescido falhou (ex.: sem retries ou cancelado), tenta uma revisão explícita completa
+      return this.startTrackedRevision(cacheKey, settings, params, false).promise;
     }
 
-    const promise = this.runUncachedProviderRevision(settings, params).finally(() => {
-      this.inFlightRevisions.delete(cacheKey);
-    });
-    this.inFlightRevisions.set(cacheKey, promise);
-    return promise;
+    return this.startTrackedRevision(cacheKey, settings, params, isPreview, senderTabId).promise;
   }
 
   public async reviseText(
@@ -439,7 +552,58 @@ export class RevisionService {
       return err(preflightError);
     }
 
-    return this.executeProviderRevision(settings, params);
+    return this.executeProviderRevision(settings, params, false);
+  }
+
+  public async previewRevision(params: PreviewRevisionParams): Promise<PreviewRevisionOutcome> {
+    const settings = await this.deps.storage.getSettings();
+    if (!this.isPreviewEligible(settings, params)) {
+      return { source: 'skipped', issues: [] };
+    }
+
+    const result = await this.executeProviderRevision(settings, params, true, params.senderTabId);
+    if (!result.ok) {
+      return this.mapSkippedPreviewError(result.error);
+    }
+
+    return {
+      source: 'ai',
+      issues: computeErrorSpansFromDiff(params.text, result.value.correctedText),
+    };
+  }
+
+  private isPreviewEligible(settings: ExtensionSettings, params: PreviewRevisionParams): boolean {
+    if (!settings.realtimeSpellcheckEnabled || !settings.realtimeAiPreviewEnabled) {
+      return false;
+    }
+    if (isHostnameDisabled(params.senderHostname, settings.disabledDomains)) {
+      return false;
+    }
+    if (params.text.trim().length < REALTIME_AI_PREVIEW_MIN_CHARS) {
+      return false;
+    }
+    if (!detectSensitiveContent(params.text).safe) {
+      return false;
+    }
+    return this.validateProviderPreflight(settings) === null;
+  }
+
+  private mapSkippedPreviewError(error: RevisionError): PreviewRevisionOutcome {
+    if (error.code === 'RATE_LIMITED') {
+      return {
+        source: 'skipped',
+        issues: [],
+        retryAfterMs: error.retryAfterMs ?? PREVIEW_ERROR_BACKOFF_MS,
+      };
+    }
+    if (
+      error.code === 'NETWORK_ERROR' ||
+      error.code === 'PROVIDER_UNAVAILABLE' ||
+      error.code === 'TIMEOUT'
+    ) {
+      return { source: 'skipped', issues: [], retryAfterMs: PREVIEW_ERROR_BACKOFF_MS };
+    }
+    return { source: 'skipped', issues: [] };
   }
 
   public async testProviderConnection(
@@ -472,7 +636,10 @@ export class RevisionService {
     return null;
   }
 
-  private async buildProvider(providerId: ProviderId): Promise<Result<AIProvider, RevisionError>> {
+  private async buildProvider(
+    providerId: ProviderId,
+    overrides?: ProviderBuildOverrides
+  ): Promise<Result<AIProvider, RevisionError>> {
     const [geminiApiKey, geminiModelId] =
       providerId === 'gemini'
         ? await Promise.all([
@@ -481,14 +648,17 @@ export class RevisionService {
           ])
         : [null, null];
 
+    const effectiveTimeoutMs = overrides?.timeoutMs ?? this.deps.timeoutMs;
+    const effectiveMaxRetries = overrides?.maxRetries ?? this.deps.maxRetries;
+
     return createAIProvider(providerId, {
       geminiApiKey,
       geminiModelId,
       onGeminiModelResolved: (modelId) => this.deps.storage.saveGeminiModelId(modelId),
       ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
       ...(this.deps.sleepImpl ? { sleepImpl: this.deps.sleepImpl } : {}),
-      ...(this.deps.timeoutMs !== undefined ? { timeoutMs: this.deps.timeoutMs } : {}),
-      ...(this.deps.maxRetries !== undefined ? { maxRetries: this.deps.maxRetries } : {}),
+      ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
+      ...(effectiveMaxRetries !== undefined ? { maxRetries: effectiveMaxRetries } : {}),
     });
   }
 }

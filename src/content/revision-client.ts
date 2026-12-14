@@ -7,7 +7,11 @@ import {
   type RevisionErrorCode,
 } from '@/core/errors/app-error';
 import { PROTOCOL_VERSION, SUPPORTED_LANGUAGE, type ProviderId } from '@/shared/constants';
-import type { ContentRuntimeRequest, SpellcheckWordSpan } from '@/shared/messages';
+import type {
+  ContentRuntimeRequest,
+  PreviewRevisionSource,
+  SpellcheckWordSpan,
+} from '@/shared/messages';
 import {
   DEFAULT_EXTENSION_SETTINGS,
   isColorVisionProfile,
@@ -20,6 +24,12 @@ export interface RevisionSuccessData {
   readonly correctedText: string;
   readonly correctionCount: number;
   readonly providerId: ProviderId;
+}
+
+export interface AiPreviewResult {
+  readonly source: PreviewRevisionSource;
+  readonly issues: readonly SpellcheckWordSpan[];
+  readonly retryAfterMs?: number;
 }
 
 const KNOWN_ERROR_CODES = new Set<string>([
@@ -153,6 +163,10 @@ function parsePublicConfig(raw: unknown): PublicConfig | null {
       cfg['realtimeSpellcheckEnabled'],
       DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled
     ),
+    realtimeAiPreviewEnabled: readBooleanOrDefault(
+      cfg['realtimeAiPreviewEnabled'],
+      DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled
+    ),
     colorVisionProfile,
   };
 }
@@ -191,6 +205,33 @@ export async function requestSpellcheck(text: string): Promise<readonly Spellche
     return [];
   } catch {
     return [];
+  }
+}
+
+export async function requestAiPreview(text: string): Promise<AiPreviewResult> {
+  try {
+    const raw = await sendRuntimeRequest({
+      type: 'PREVIEW_REVISION',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+      text,
+      language: SUPPORTED_LANGUAGE,
+    });
+    if (!isPlainRecord(raw) || raw['ok'] !== true) {
+      return { source: 'skipped', issues: [] };
+    }
+    const source: PreviewRevisionSource = raw['source'] === 'ai' ? 'ai' : 'skipped';
+    const retryAfterMs =
+      typeof raw['retryAfterMs'] === 'number' && Number.isFinite(raw['retryAfterMs'])
+        ? raw['retryAfterMs']
+        : undefined;
+    return {
+      source,
+      issues: source === 'ai' ? parseSpellcheckSpans(raw['issues']) : [],
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  } catch {
+    return { source: 'skipped', issues: [] };
   }
 }
 

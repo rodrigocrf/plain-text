@@ -52,6 +52,13 @@ export function withRealtimeSpellcheck(
   return { ...settings, realtimeSpellcheckEnabled: enabled };
 }
 
+export function withRealtimeAiPreview(
+  settings: ExtensionSettings,
+  enabled: boolean
+): ExtensionSettings {
+  return { ...settings, realtimeAiPreviewEnabled: enabled };
+}
+
 export function withColorVisionProfile(
   settings: ExtensionSettings,
   profile: ColorVisionProfile

@@ -449,4 +449,161 @@ describe('field-detector e UI em Shadow DOM', () => {
     computedStyleSpy.mockRestore();
     cleanup();
   });
+
+  it('atualiza sublinhados e badge com a pré-análise por IA sem abrir popover, descarta respostas obsoletas e sincroniza contagem após duplo clique', async () => {
+    const original =
+      'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.';
+    const corrected =
+      'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.';
+
+    const textarea = document.createElement('textarea');
+    textarea.value = original;
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const offlineSpy = vi.fn(() => Promise.resolve([{ start: 118, end: 134 }]));
+    const aiPreviewSpy = vi.fn(() =>
+      Promise.resolve({
+        source: 'ai' as const,
+        issues: [
+          { start: 49, end: 59 },
+          { start: 116, end: 117 },
+          { start: 118, end: 134 },
+        ],
+      })
+    );
+    const revisionSpy = vi.fn(() =>
+      Promise.resolve({
+        ok: true as const,
+        value: {
+          correctedText: corrected,
+          correctionCount: 4,
+          providerId: 'gemini' as const,
+        },
+      })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 25,
+      aiPreviewDebounceMs: 25,
+      spellcheckFetcher: offlineSpy,
+      aiPreviewFetcher: aiPreviewSpy,
+      revisionFetcher: revisionSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const popover = requireHtmlElement(shadow, '[role="status"]');
+    const underlineLayer = requireHtmlElement(shadow, '[data-plain-text-underlines="true"]');
+
+    // Primeiro aparece o offline (1), depois a pré-análise por IA eleva para os 3 erros completos sem abrir popover
+    await vi.waitFor(() => {
+      expect(badge.textContent).toBe('3');
+    });
+    expect(underlineLayer.getAttribute('data-issue-count')).toBe('3');
+    expect(popover.hidden).toBe(true);
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+
+    // Ao aplicar com duplo clique, popover reporta exatamente 3 correções (paridade com o badge) e não redispara pré-análise
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(trigger.getAttribute('data-state')).toBe('success');
+    });
+    expect(textarea.value).toBe(corrected);
+    expect(popover.textContent).toContain('3 correções');
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+
+    cleanup();
+  });
+
+  it('mantém sublinhados offline em fallback silencioso e descarta pré-análise por IA se o usuário voltar a digitar', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Texto com corrije aqui';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    let resolvePendingPreview:
+      | ((res: {
+          readonly source: 'ai';
+          readonly issues: readonly { readonly start: number; readonly end: number }[];
+        }) => void)
+      | undefined;
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const offlineSpy = vi.fn(() => Promise.resolve([{ start: 10, end: 17 }]));
+    const aiPreviewSpy = vi.fn(
+      (text: string) =>
+        new Promise<{
+          readonly source: 'ai' | 'skipped';
+          readonly issues: readonly { readonly start: number; readonly end: number }[];
+          readonly retryAfterMs?: number;
+        }>((resolve) => {
+          if (text === 'Texto com corrije aqui') {
+            resolvePendingPreview = resolve;
+            return;
+          }
+          resolve({ source: 'skipped', issues: [], retryAfterMs: 5_000 });
+        })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 10,
+      aiPreviewDebounceMs: 250,
+      spellcheckFetcher: offlineSpy,
+      aiPreviewFetcher: aiPreviewSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const popover = requireHtmlElement(shadow, '[role="status"]');
+    await vi.waitFor(() => {
+      expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(badge.textContent).toBe('1');
+
+    // Usuário volta a digitar enquanto a 1ª pré-análise ainda está em voo
+    textarea.value = 'Texto com corrije editado';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+
+    // A resposta antiga da IA chega depois da edição -> deve ser descartada sem alterar a contagem
+    resolvePendingPreview?.({
+      source: 'ai',
+      issues: [
+        { start: 0, end: 5 },
+        { start: 10, end: 17 },
+        { start: 18, end: 22 },
+      ],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(badge.textContent).not.toBe('3');
+    expect(popover.hidden).toBe(true);
+
+    // Após debounce do novo texto, preview faz skip com backoff e mantém o offline (1) sem exibir erro
+    await vi.waitFor(
+      () => {
+        expect(aiPreviewSpy).toHaveBeenCalledTimes(2);
+      },
+      { timeout: 1_500 }
+    );
+    expect(badge.textContent).toBe('1');
+    expect(popover.hidden).toBe(true);
+
+    cleanup();
+  });
 });

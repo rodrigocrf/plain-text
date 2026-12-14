@@ -104,10 +104,12 @@
       <section class="card" aria-labelledby="heading-privacy">
         <h2 id="heading-privacy">3. Privacidade e Consentimento Explícito (LGPD)</h2>
         <p class="muted">
-          <strong>Zero telemetria:</strong> a extensão não envia texto automaticamente ao digitar,
-          não grava histórico de mensagens e bloqueia campos sensíveis (senhas, cartões, OTP, CPF e
-          e-mail). O texto só é enviado após duplo clique explícito no ícone e somente mediante
-          consentimento ativo abaixo.
+          <strong>Zero telemetria:</strong> a extensão não grava histórico de mensagens e bloqueia
+          campos sensíveis (senhas, cartões, OTP, CPF e e-mail) bem como conteúdos sensíveis
+          detectados localmente (chaves e cartões). Mediante o consentimento ativo abaixo, o texto
+          pode ser enviado ao Gemini no duplo clique e, caso a opção de pré-análise por IA na seção
+          4 esteja ativada, após uma pausa na digitação para antecipar todas as correções antes do
+          clique.
         </p>
 
         <article class="consent-box">
@@ -162,18 +164,31 @@
           4. Verificação em Tempo Real e Acessibilidade (Daltonismo)
         </h2>
         <p class="muted">
-          Verifica ortografia, concordância frequente, vírgulas estruturais, acentos comuns, espaços
-          extras e pontuação em português do Brasil 100% localmente no navegador (nenhum texto é
-          enviado à internet ao digitar). A revisão completa por IA acontece apenas no duplo clique.
+          Destaca imediatamente ortografia e regras locais em português do Brasil (offline) enquanto
+          você digita e, com a pré-análise por IA ativada e consentimento vigente, sincroniza
+          automaticamente após pausa na digitação todas as correções de pontuação, vírgulas,
+          concordância e semântica que serão aplicadas no duplo clique.
         </p>
 
         <label class="checkbox-option">
           <input type="checkbox" id="realtime-spellcheck-toggle" />
           <span>
-            <strong>Ativar sublinhado em tempo real (100% offline)</strong>
+            <strong>Ativar sublinhado em tempo real</strong>
             <small class="hint">
-              Destaca erros com traço reto enquanto você digita e exibe a contagem no ícone, sem
-              consumir sua cota da Gemini API.
+              Destaca erros com traço reto enquanto você digita e exibe a contagem total no ícone.
+            </small>
+          </span>
+        </label>
+
+        <label class="checkbox-option">
+          <input type="checkbox" id="realtime-ai-preview-toggle" />
+          <span>
+            <strong>Pré-análise completa por IA ao pausar digitação</strong>
+            <small class="hint">
+              Após pausa breve (~1,1 s) com consentimento ativo, consulta a IA para mostrar todos os
+              erros (inclusive vírgulas, ponto e vírgula, concordância e semântica) antes de clicar
+              — e aplica instantaneamente do cache no duplo clique sem chamada extra. Em caso de
+              cota atingida, mantém o modo offline silenciosamente.
             </small>
           </span>
         </label>

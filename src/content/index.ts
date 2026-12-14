@@ -1,9 +1,15 @@
 import { createRevisionError, type Result, type RevisionError } from '@/core/errors/app-error';
 import { detectSensitiveContent } from '@/core/security/sensitive-content';
-import { computeCorrectedSpansFromDiff } from '@/core/text/text-diff-hunks';
+import {
+  computeCorrectedSpansFromDiff,
+  computeErrorSpansFromDiff,
+} from '@/core/text/text-diff-hunks';
 import {
   CORRECTION_HIGHLIGHT_DURATION_MS,
   MAX_TEXT_LENGTH_CHARS,
+  REALTIME_AI_PREVIEW_DEBOUNCE_MS,
+  REALTIME_AI_PREVIEW_FOCUS_DELAY_MS,
+  REALTIME_AI_PREVIEW_MIN_CHARS,
   REALTIME_SPELLCHECK_DEBOUNCE_MS,
   WARMUP_THROTTLE_MS,
   type ColorVisionProfile,
@@ -17,12 +23,14 @@ import {
   isFormTextControl,
 } from '@/content/field-snapshot';
 import {
+  requestAiPreview,
   requestMarkOnboardingSeen,
   requestOpenOptions,
   requestPublicConfig,
   requestSpellcheck,
   requestTextRevision,
   requestWarmup,
+  type AiPreviewResult,
   type RevisionSuccessData,
 } from '@/content/revision-client';
 import { applyFieldReplacement } from '@/content/text-applier';
@@ -46,6 +54,7 @@ export interface RevisionOutcome {
   readonly canUndo: boolean;
   readonly correctedSpans?: readonly SpellcheckWordSpan[];
   readonly appliedFullText?: string;
+  readonly wasPartialSelection?: boolean;
 }
 
 export interface RevisionFailure {
@@ -62,6 +71,7 @@ export type TextRevisionFetcher = (
 ) => Promise<Result<RevisionSuccessData, RevisionError>>;
 
 export type SpellcheckFetcher = (text: string) => Promise<readonly SpellcheckWordSpan[]>;
+export type AiPreviewFetcher = (text: string) => Promise<AiPreviewResult>;
 export type WarmupRequester = () => Promise<boolean>;
 
 export interface ContentScriptOptions {
@@ -72,9 +82,14 @@ export interface ContentScriptOptions {
   readonly onboardingStorage?: OnboardingStorage;
   readonly revisionFetcher?: TextRevisionFetcher;
   readonly spellcheckFetcher?: SpellcheckFetcher;
+  readonly aiPreviewFetcher?: AiPreviewFetcher;
   readonly warmupRequester?: WarmupRequester;
   readonly initialColorVisionProfile?: ColorVisionProfile;
   readonly initialRealtimeSpellcheckEnabled?: boolean;
+  readonly initialRealtimeAiPreviewEnabled?: boolean;
+  readonly initialHasConsent?: boolean;
+  readonly aiPreviewDebounceMs?: number;
+  readonly aiPreviewFocusDelayMs?: number;
   readonly highlightDurationMs?: number;
   readonly onRevisionRequested?: RevisionTriggerHandler;
   readonly onUndoRequested?: (field: EditableFieldElement) => void;
@@ -150,6 +165,39 @@ function resolveDefaultAllowLocalhost(): boolean {
   return import.meta.env.MODE === 'e2e';
 }
 
+function validateRevisionTargetText(targetText: string): RevisionOutcome | RevisionFailure | null {
+  if (targetText.trim().length === 0) {
+    return { ok: true, correctionCount: 0, canUndo: false };
+  }
+  if (targetText.length > MAX_TEXT_LENGTH_CHARS) {
+    return { ok: false, error: createRevisionError('TEXT_TOO_LONG', false) };
+  }
+  if (!detectSensitiveContent(targetText).safe) {
+    return { ok: false, error: createRevisionError('SENSITIVE_CONTENT_DETECTED', false) };
+  }
+  return null;
+}
+
+function buildAppliedRevisionOutcome(
+  originalFullText: string,
+  appliedFullText: string,
+  fallbackCorrectionCount: number,
+  wasPartialSelection: boolean
+): RevisionOutcome {
+  const errorSpansBeforeApply = computeErrorSpansFromDiff(originalFullText, appliedFullText);
+  const correctedSpans = computeCorrectedSpansFromDiff(originalFullText, appliedFullText);
+  const resolvedCount =
+    errorSpansBeforeApply.length > 0 ? errorSpansBeforeApply.length : fallbackCorrectionCount;
+  return {
+    ok: true,
+    correctionCount: Math.max(1, resolvedCount),
+    canUndo: true,
+    correctedSpans,
+    appliedFullText,
+    wasPartialSelection,
+  };
+}
+
 async function runDefaultRevisionFlow(
   field: EditableFieldElement,
   undoManager: UndoManager,
@@ -157,14 +205,9 @@ async function runDefaultRevisionFlow(
   withApplyGuard: <T>(fn: () => Promise<T>) => Promise<T>
 ): Promise<RevisionOutcome | RevisionFailure> {
   const snapshot = captureFieldSnapshot(field);
-  if (snapshot.targetText.trim().length === 0) {
-    return { ok: true, correctionCount: 0, canUndo: false };
-  }
-  if (snapshot.targetText.length > MAX_TEXT_LENGTH_CHARS) {
-    return { ok: false, error: createRevisionError('TEXT_TOO_LONG', false) };
-  }
-  if (!detectSensitiveContent(snapshot.targetText).safe) {
-    return { ok: false, error: createRevisionError('SENSITIVE_CONTENT_DETECTED', false) };
+  const precheck = validateRevisionTargetText(snapshot.targetText);
+  if (precheck) {
+    return precheck;
   }
 
   const response = await revisionFetcher(snapshot.targetText);
@@ -175,7 +218,13 @@ async function runDefaultRevisionFlow(
     return { ok: false, error: createRevisionError('CONCURRENT_EDIT_CONFLICT', false) };
   }
   if (response.value.correctedText === snapshot.targetText) {
-    return { ok: true, correctionCount: 0, canUndo: false };
+    return {
+      ok: true,
+      correctionCount: 0,
+      canUndo: false,
+      appliedFullText: snapshot.fullText,
+      wasPartialSelection: snapshot.hasSelection,
+    };
   }
 
   undoManager.captureBeforeApply(field, snapshot);
@@ -187,14 +236,27 @@ async function runDefaultRevisionFlow(
     return { ok: false, error: applied.error };
   }
   const appliedFullText = captureFieldSnapshot(field).fullText;
-  const correctedSpans = computeCorrectedSpansFromDiff(snapshot.fullText, appliedFullText);
-  return {
-    ok: true,
-    correctionCount: Math.max(1, response.value.correctionCount),
-    canUndo: true,
-    correctedSpans,
+  return buildAppliedRevisionOutcome(
+    snapshot.fullText,
     appliedFullText,
-  };
+    response.value.correctionCount,
+    snapshot.hasSelection
+  );
+}
+
+function areSpansEqual(
+  a: readonly SpellcheckWordSpan[],
+  b: readonly SpellcheckWordSpan[]
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.start !== b[i]?.start || a[i]?.end !== b[i]?.end) {
+      return false;
+    }
+  }
+  return true;
 }
 
 interface ResolvedContentRuntimeConfig {
@@ -203,10 +265,35 @@ interface ResolvedContentRuntimeConfig {
   readonly allowLocalhostHttp: boolean;
   readonly onboardingStorage: OnboardingStorage;
   readonly spellcheckFetcher: SpellcheckFetcher;
+  readonly aiPreviewFetcher: AiPreviewFetcher;
   readonly warmupRequester: WarmupRequester;
   readonly highlightDurationMs: number;
   readonly initialRealtimeSpellcheckEnabled: boolean;
+  readonly initialRealtimeAiPreviewEnabled: boolean;
+  readonly initialHasConsent: boolean;
+  readonly aiPreviewDebounceMs: number;
+  readonly aiPreviewFocusDelayMs: number;
   readonly initialColorVisionProfile: ColorVisionProfile;
+}
+
+function resolveRuntimePreferences(options: ContentScriptOptions): {
+  readonly highlightDurationMs: number;
+  readonly initialRealtimeSpellcheckEnabled: boolean;
+  readonly initialRealtimeAiPreviewEnabled: boolean;
+  readonly initialHasConsent: boolean;
+  readonly aiPreviewDebounceMs: number;
+  readonly aiPreviewFocusDelayMs: number;
+  readonly initialColorVisionProfile: ColorVisionProfile;
+} {
+  return {
+    highlightDurationMs: options.highlightDurationMs ?? CORRECTION_HIGHLIGHT_DURATION_MS,
+    initialRealtimeSpellcheckEnabled: options.initialRealtimeSpellcheckEnabled ?? true,
+    initialRealtimeAiPreviewEnabled: options.initialRealtimeAiPreviewEnabled ?? true,
+    initialHasConsent: options.initialHasConsent ?? false,
+    aiPreviewDebounceMs: options.aiPreviewDebounceMs ?? REALTIME_AI_PREVIEW_DEBOUNCE_MS,
+    aiPreviewFocusDelayMs: options.aiPreviewFocusDelayMs ?? REALTIME_AI_PREVIEW_FOCUS_DELAY_MS,
+    initialColorVisionProfile: options.initialColorVisionProfile ?? 'default',
+  };
 }
 
 function resolveContentRuntimeConfig(options: ContentScriptOptions): ResolvedContentRuntimeConfig {
@@ -216,10 +303,9 @@ function resolveContentRuntimeConfig(options: ContentScriptOptions): ResolvedCon
     allowLocalhostHttp: options.allowLocalhostHttp ?? resolveDefaultAllowLocalhost(),
     onboardingStorage: options.onboardingStorage ?? createChromeOnboardingStorage(),
     spellcheckFetcher: options.spellcheckFetcher ?? requestSpellcheck,
+    aiPreviewFetcher: options.aiPreviewFetcher ?? requestAiPreview,
     warmupRequester: options.warmupRequester ?? requestWarmup,
-    highlightDurationMs: options.highlightDurationMs ?? CORRECTION_HIGHLIGHT_DURATION_MS,
-    initialRealtimeSpellcheckEnabled: options.initialRealtimeSpellcheckEnabled ?? true,
-    initialColorVisionProfile: options.initialColorVisionProfile ?? 'default',
+    ...resolveRuntimePreferences(options),
   };
 }
 
@@ -230,8 +316,11 @@ class FieldUiController {
   private readonly onboardingStorage: OnboardingStorage;
   private readonly undoManager = new UndoManager();
   private readonly spellcheckFetcher: SpellcheckFetcher;
+  private readonly aiPreviewFetcher: AiPreviewFetcher;
   private readonly warmupRequester: WarmupRequester;
   private readonly highlightDurationMs: number;
+  private readonly aiPreviewDebounceMs: number;
+  private readonly aiPreviewFocusDelayMs: number;
   private readonly onRevisionRequested: RevisionTriggerHandler;
   private readonly onUndoRequested: (field: EditableFieldElement) => void;
   private readonly shadowHost: ShadowHost;
@@ -244,17 +333,24 @@ class FieldUiController {
   private activeField: EditableFieldElement | null = null;
   private hasSeenTooltip = false;
   private isDomainDisabled = false;
+  private hasConsentForActiveProvider: boolean;
   private realtimeSpellcheckEnabled: boolean;
+  private realtimeAiPreviewEnabled: boolean;
   private colorVisionProfile: ColorVisionProfile;
   private isApplyingChange = false;
   private lastWarmupAtMs = 0;
   private fieldContentVersion = 0;
   private spellcheckedContentVersion = -1;
+  private aiPreviewedContentVersion = -1;
   private highlightContentVersion = -1;
   private rafId: number | null = null;
   private spellcheckTimer: ReturnType<typeof setTimeout> | null = null;
+  private aiPreviewTimer: ReturnType<typeof setTimeout> | null = null;
   private spellcheckSeq = 0;
+  private aiPreviewSeq = 0;
+  private aiPreviewBackoffUntilMs = 0;
   private lastSpellcheckedText = '';
+  private lastAiPreviewedText = '';
   private currentIssues: readonly SpellcheckWordSpan[] = [];
   private highlightFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -268,9 +364,14 @@ class FieldUiController {
     this.allowLocalhostHttp = cfg.allowLocalhostHttp;
     this.onboardingStorage = cfg.onboardingStorage;
     this.spellcheckFetcher = cfg.spellcheckFetcher;
+    this.aiPreviewFetcher = cfg.aiPreviewFetcher;
     this.warmupRequester = cfg.warmupRequester;
     this.highlightDurationMs = cfg.highlightDurationMs;
+    this.aiPreviewDebounceMs = cfg.aiPreviewDebounceMs;
+    this.aiPreviewFocusDelayMs = cfg.aiPreviewFocusDelayMs;
     this.realtimeSpellcheckEnabled = cfg.initialRealtimeSpellcheckEnabled;
+    this.realtimeAiPreviewEnabled = cfg.initialRealtimeAiPreviewEnabled;
+    this.hasConsentForActiveProvider = cfg.initialHasConsent;
     this.colorVisionProfile = cfg.initialColorVisionProfile;
 
     this.onRevisionRequested = this.resolveRevisionHandler(options);
@@ -336,9 +437,13 @@ class FieldUiController {
       void this.runWithApplyGuard(() => this.undoManager.undo(field)).then(() => {
         if (this.isStillActiveField(field)) {
           this.fieldContentVersion += 1;
+          this.lastAiPreviewedText = '';
+          this.aiPreviewedContentVersion = -1;
           this.clearCorrectionHighlights();
           this.schedulePositionUpdate();
           this.scheduleSpellcheck(field, 0);
+          // Texto original restaurado costuma estar no cache em RAM do Service Worker (<1 ms)
+          this.scheduleAiPreview(field, 0);
         }
       });
     };
@@ -414,8 +519,10 @@ class FieldUiController {
       if (publicConfig) {
         this.isDomainDisabled = publicConfig.isDomainDisabled;
         this.hasSeenTooltip = publicConfig.hasSeenOnboardingTooltip;
+        this.hasConsentForActiveProvider = publicConfig.hasConsentForActiveProvider;
         this.applySpellcheckPreferences(
           publicConfig.realtimeSpellcheckEnabled,
+          publicConfig.realtimeAiPreviewEnabled,
           publicConfig.colorVisionProfile
         );
       } else {
@@ -435,21 +542,54 @@ class FieldUiController {
     }
   }
 
-  private applySpellcheckPreferences(enabled: boolean, profile: ColorVisionProfile): void {
-    const needsRescan = !this.realtimeSpellcheckEnabled && enabled;
+  private syncAiPreviewPreferenceChange(prevCanAi: boolean, field: EditableFieldElement): void {
+    if (!this.canRunAiPreview()) {
+      this.cancelAiPreview();
+      if (prevCanAi) {
+        this.scheduleSpellcheck(field, 0);
+      }
+      return;
+    }
+    this.schedulePendingAiPreviewIfNeeded(field);
+  }
+
+  private applySpellcheckPreferences(
+    enabled: boolean,
+    aiPreviewEnabled: boolean,
+    profile: ColorVisionProfile
+  ): void {
+    const needsOfflineRescan = !this.realtimeSpellcheckEnabled && enabled;
+    const prevCanAi = this.canRunAiPreview();
     this.realtimeSpellcheckEnabled = enabled;
+    this.realtimeAiPreviewEnabled = aiPreviewEnabled;
     this.colorVisionProfile = profile;
     this.underlineOverlay.setColorVisionProfile(profile);
 
-    if (this.activeField?.isConnected) {
-      this.renderActiveHighlights(this.activeField);
+    const activeField = this.activeField?.isConnected ? this.activeField : null;
+    if (activeField) {
+      this.renderActiveHighlights(activeField);
     }
     if (!enabled) {
       this.clearSpellcheckState();
       return;
     }
-    if (this.activeField?.isConnected) {
-      this.refreshActiveFieldUnderlines(this.activeField, needsRescan);
+    if (!activeField) {
+      if (!this.canRunAiPreview()) {
+        this.cancelAiPreview();
+      }
+      return;
+    }
+    this.refreshActiveFieldUnderlines(activeField, needsOfflineRescan);
+    this.syncAiPreviewPreferenceChange(prevCanAi, activeField);
+  }
+
+  private schedulePendingAiPreviewIfNeeded(field: EditableFieldElement): void {
+    if (
+      this.canRunAiPreview() &&
+      this.aiPreviewedContentVersion !== this.fieldContentVersion &&
+      this.triggerButton.getState() === 'idle'
+    ) {
+      this.scheduleAiPreview(field, this.aiPreviewFocusDelayMs);
     }
   }
 
@@ -468,6 +608,8 @@ class FieldUiController {
     }
     if (event.target instanceof Node && this.activeField.contains(event.target)) {
       this.fieldContentVersion += 1;
+      this.aiPreviewedContentVersion = -1;
+      this.lastAiPreviewedText = '';
       if (this.triggerButton.getState() === 'success') {
         this.popover.hide();
         this.triggerButton.setState('idle');
@@ -477,6 +619,7 @@ class FieldUiController {
       if (this.realtimeSpellcheckEnabled) {
         this.underlineOverlay.clear();
         this.scheduleSpellcheck(this.activeField, REALTIME_SPELLCHECK_DEBOUNCE_MS);
+        this.scheduleAiPreview(this.activeField, this.aiPreviewDebounceMs);
       }
     }
   };
@@ -530,6 +673,7 @@ class FieldUiController {
     this.updateOverlayPosition();
     if (fieldChanged && this.realtimeSpellcheckEnabled) {
       this.scheduleSpellcheck(field, 0);
+      this.scheduleAiPreview(field, this.aiPreviewFocusDelayMs);
     }
   }
 
@@ -550,14 +694,33 @@ class FieldUiController {
       clearTimeout(this.spellcheckTimer);
       this.spellcheckTimer = null;
     }
+    if (this.aiPreviewTimer !== null) {
+      clearTimeout(this.aiPreviewTimer);
+      this.aiPreviewTimer = null;
+    }
+  }
+
+  private cancelAiPreview(): void {
+    if (this.aiPreviewTimer !== null) {
+      clearTimeout(this.aiPreviewTimer);
+      this.aiPreviewTimer = null;
+    }
+    this.aiPreviewSeq += 1;
+    this.aiPreviewedContentVersion = -1;
+    this.lastAiPreviewedText = '';
+    this.triggerButton.setAnalyzing(false);
   }
 
   private clearSpellcheckState(): void {
     this.clearSpellcheckTimers();
     this.spellcheckSeq += 1;
+    this.aiPreviewSeq += 1;
     this.spellcheckedContentVersion = -1;
+    this.aiPreviewedContentVersion = -1;
     this.lastSpellcheckedText = '';
+    this.lastAiPreviewedText = '';
     this.currentIssues = [];
+    this.triggerButton.setAnalyzing(false);
     this.underlineOverlay.clear();
     this.triggerButton.setIssueCount(0, this.underlineOverlay.getTheme());
   }
@@ -639,7 +802,10 @@ class FieldUiController {
     if (!this.realtimeSpellcheckEnabled || this.isDomainDisabled) {
       return;
     }
-    this.clearSpellcheckTimers();
+    if (this.spellcheckTimer !== null) {
+      clearTimeout(this.spellcheckTimer);
+      this.spellcheckTimer = null;
+    }
     const seq = ++this.spellcheckSeq;
     const run = (): void => {
       this.spellcheckTimer = null;
@@ -652,38 +818,159 @@ class FieldUiController {
     this.spellcheckTimer = setTimeout(run, delayMs);
   }
 
+  private canRunAiPreview(): boolean {
+    return (
+      this.realtimeSpellcheckEnabled &&
+      this.realtimeAiPreviewEnabled &&
+      this.hasConsentForActiveProvider &&
+      !this.isDomainDisabled
+    );
+  }
+
+  private scheduleAiPreview(field: EditableFieldElement, delayMs: number): void {
+    if (this.aiPreviewTimer !== null) {
+      clearTimeout(this.aiPreviewTimer);
+      this.aiPreviewTimer = null;
+    }
+    this.aiPreviewSeq += 1;
+    this.triggerButton.setAnalyzing(false);
+    if (!this.canRunAiPreview()) {
+      return;
+    }
+    const seq = this.aiPreviewSeq;
+    const run = (): void => {
+      this.aiPreviewTimer = null;
+      void this.executeAiPreview(field, seq);
+    };
+    if (delayMs <= 0) {
+      run();
+      return;
+    }
+    this.aiPreviewTimer = setTimeout(run, delayMs);
+  }
+
+  private isTextSnapshotStillValid(
+    field: EditableFieldElement,
+    expectedVersion: number,
+    expectedText: string
+  ): boolean {
+    return (
+      this.fieldContentVersion === expectedVersion &&
+      captureFieldSnapshot(field).fullText === expectedText
+    );
+  }
+
+  private clearSpellcheckIssuesForText(text: string, version: number): void {
+    this.currentIssues = [];
+    this.lastSpellcheckedText = text;
+    this.spellcheckedContentVersion = version;
+    this.underlineOverlay.clear();
+    this.triggerButton.setIssueCount(0, this.underlineOverlay.getTheme());
+  }
+
+  private isEligibleForOfflineSpellcheck(text: string): boolean {
+    return (
+      text.trim().length > 0 &&
+      text.length <= MAX_TEXT_LENGTH_CHARS &&
+      detectSensitiveContent(text).safe
+    );
+  }
+
   private async executeSpellcheck(field: EditableFieldElement, seq: number): Promise<void> {
     if (!this.isStillActiveField(field) || !this.realtimeSpellcheckEnabled) {
       return;
     }
     const startedVersion = this.fieldContentVersion;
     const text = captureFieldSnapshot(field).fullText;
-    if (
-      text.trim().length === 0 ||
-      text.length > MAX_TEXT_LENGTH_CHARS ||
-      !detectSensitiveContent(text).safe
-    ) {
-      this.currentIssues = [];
-      this.lastSpellcheckedText = text;
-      this.spellcheckedContentVersion = startedVersion;
-      this.underlineOverlay.clear();
-      this.triggerButton.setIssueCount(0, this.underlineOverlay.getTheme());
+    if (!this.isEligibleForOfflineSpellcheck(text)) {
+      this.clearSpellcheckIssuesForText(text, startedVersion);
       return;
     }
 
     const issues = await this.spellcheckFetcher(text);
-    if (seq !== this.spellcheckSeq || !this.isStillActiveField(field)) {
-      return;
-    }
     if (
-      this.fieldContentVersion !== startedVersion ||
-      captureFieldSnapshot(field).fullText !== text
+      seq !== this.spellcheckSeq ||
+      !this.isStillActiveField(field) ||
+      this.aiPreviewedContentVersion === startedVersion ||
+      !this.isTextSnapshotStillValid(field, startedVersion, text)
     ) {
       return;
     }
 
+    this.applyDetectedIssues(field, text, startedVersion, issues);
+  }
+
+  private isEligibleForAiPreviewText(text: string): boolean {
+    if (text.trim().length < REALTIME_AI_PREVIEW_MIN_CHARS) {
+      return false;
+    }
+    if (text.length > MAX_TEXT_LENGTH_CHARS || text === this.lastAiPreviewedText) {
+      return false;
+    }
+    return detectSensitiveContent(text).safe;
+  }
+
+  private canStartAiPreviewNow(field: EditableFieldElement): boolean {
+    return (
+      this.isStillActiveField(field) &&
+      this.canRunAiPreview() &&
+      this.triggerButton.getState() !== 'loading' &&
+      Date.now() >= this.aiPreviewBackoffUntilMs
+    );
+  }
+
+  private recordPreviewBackoff(retryAfterMs: number | undefined): void {
+    if (retryAfterMs !== undefined && retryAfterMs > 0) {
+      this.aiPreviewBackoffUntilMs = Date.now() + retryAfterMs;
+    }
+  }
+
+  private async executeAiPreview(field: EditableFieldElement, seq: number): Promise<void> {
+    if (!this.canStartAiPreviewNow(field)) {
+      return;
+    }
+
+    const startedVersion = this.fieldContentVersion;
+    const text = captureFieldSnapshot(field).fullText;
+    if (!this.isEligibleForAiPreviewText(text)) {
+      return;
+    }
+
+    this.triggerButton.setAnalyzing(true);
+    const result = await this.aiPreviewFetcher(text);
+    if (seq !== this.aiPreviewSeq || !this.isStillActiveField(field)) {
+      return;
+    }
+    this.triggerButton.setAnalyzing(false);
+
+    if (result.source !== 'ai') {
+      this.recordPreviewBackoff(result.retryAfterMs);
+      return;
+    }
+    if (!this.isTextSnapshotStillValid(field, startedVersion, text)) {
+      return;
+    }
+
+    this.lastAiPreviewedText = text;
+    this.aiPreviewedContentVersion = startedVersion;
+    this.applyDetectedIssues(field, text, startedVersion, result.issues);
+  }
+
+  private applyDetectedIssues(
+    field: EditableFieldElement,
+    text: string,
+    version: number,
+    issues: readonly SpellcheckWordSpan[]
+  ): void {
+    const unchanged =
+      this.spellcheckedContentVersion === version &&
+      this.lastSpellcheckedText === text &&
+      areSpansEqual(this.currentIssues, issues);
     this.lastSpellcheckedText = text;
-    this.spellcheckedContentVersion = startedVersion;
+    this.spellcheckedContentVersion = version;
+    if (unchanged) {
+      return;
+    }
     this.currentIssues = issues;
     this.renderActiveUnderlines(field);
     this.triggerButton.setIssueCount(issues.length, this.underlineOverlay.getTheme());
@@ -774,6 +1061,9 @@ class FieldUiController {
     }
 
     void this.markTooltipSeen();
+    this.clearSpellcheckTimers();
+    this.aiPreviewSeq += 1;
+    this.triggerButton.setAnalyzing(false);
     const coords = computeTriggerCoords(
       field.getBoundingClientRect(),
       this.win.innerWidth,
@@ -814,6 +1104,10 @@ class FieldUiController {
   ): void {
     this.fieldContentVersion += 1;
     this.clearSpellcheckState();
+    if (!outcome.wasPartialSelection && outcome.appliedFullText !== undefined) {
+      this.lastAiPreviewedText = outcome.appliedFullText;
+      this.aiPreviewedContentVersion = this.fieldContentVersion;
+    }
     this.triggerButton.setState('success');
     this.popover.showSuccess(outcome.correctionCount, outcome.canUndo, coords, this.win.innerWidth);
     if (
@@ -822,6 +1116,10 @@ class FieldUiController {
       outcome.appliedFullText !== undefined
     ) {
       this.showCorrectionHighlights(field, outcome.appliedFullText, outcome.correctedSpans);
+    }
+    if (outcome.wasPartialSelection && this.realtimeSpellcheckEnabled) {
+      this.scheduleSpellcheck(field, 0);
+      this.scheduleAiPreview(field, this.aiPreviewFocusDelayMs);
     }
     this.schedulePositionUpdate();
   }
