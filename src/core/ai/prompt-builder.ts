@@ -8,18 +8,21 @@ export interface ProofreadPromptMessages {
 
 const PUNCTUATION_RULES = [
   'REGRAS OBRIGATÓRIAS DE VÍRGULA E PONTUAÇÃO (mesmo em mensagens curtas ou informais):',
+  '- Inicie sempre a primeira palavra da mensagem, de cada parágrafo e após pontuação final (. ? !) com letra maiúscula — inclusive em frases ou expressões curtas sem verbo (ex.: "teste de qalidade" -> "Teste de qualidade"), preservando apenas URLs, e-mails e códigos técnicos.',
   '- Insira vírgulas em vocativos, adjuntos adverbiais deslocados, enumerações, apostos/expressões intercaladas, orações subordinadas antepostas e antes de conjunções adversativas/conclusivas/explicativas (mas, porém, contudo, portanto, pois).',
   '- Remova vírgulas proibidas entre sujeito e verbo ou entre verbo e complemento.',
-  '- Aplique ponto final (.), interrogação (?), exclamação (!), dois-pontos (:) e ponto e vírgula (;), corrija maiúsculas após pontuação e ajuste espaços (sem espaço antes de , . ; : ? ! e sem espaços duplos).',
+  '- Aplique ponto final (.), interrogação (?), exclamação (!), dois-pontos (:) e ponto e vírgula (;) e ajuste espaços (sem espaço antes de , . ; : ? ! e sem espaços duplos).',
 ].join('\n');
 
 const FEW_SHOT_EXAMPLES = [
   'EXEMPLOS DE ENTRADA E SAÍDA ESPERADA:',
-  'Entrada: Segundo meus testes a extensao nao corrije virgula e pontuacao',
+  'Entrada: segundo meus testes a extensao nao corrije virgula e pontuacao',
   'Saída: {"correctedText":"Segundo meus testes, a extensão não corrige vírgula e pontuação."}',
-  'Entrada: Oi Joao tudo bem o relatorio, ficou pronto mas nao sei se voce viu',
+  'Entrada: teste de qalidade',
+  'Saída: {"correctedText":"Teste de qualidade"}',
+  'Entrada: oi Joao tudo bem o relatorio, ficou pronto mas nao sei se voce viu',
   'Saída: {"correctedText":"Oi, João, tudo bem? O relatório ficou pronto, mas não sei se você viu."}',
-  'Entrada: Comprei pao leite e cafe ? Quando chegar me avise',
+  'Entrada: comprei pao leite e cafe ? quando chegar me avise',
   'Saída: {"correctedText":"Comprei pão, leite e café? Quando chegar, me avise."}',
 ].join('\n');
 

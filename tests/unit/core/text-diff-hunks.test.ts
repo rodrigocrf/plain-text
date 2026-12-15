@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { describeTextCorrection } from '@/core/text/correction-describer';
 import {
   computeCorrectedSpansFromDiff,
   computeErrorSpansFromDiff,
@@ -121,5 +122,95 @@ describe('computeTextDiffHunks', () => {
       'corrije',
       'obijetivu',
     ]);
+  });
+
+  it('gera descrições breves e sugestões exatas para cada categoria de correção', () => {
+    const cases: ReadonlyArray<{
+      readonly original: string;
+      readonly corrected: string;
+      readonly expected: ReadonlyArray<{
+        readonly excerpt: string;
+        readonly description: string;
+        readonly suggestion: string;
+      }>;
+    }> = [
+      {
+        original:
+          'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.',
+        corrected:
+          'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.',
+        expected: [
+          {
+            excerpt: 'paralelos,',
+            description: 'Trocar vírgula por ponto e vírgula',
+            suggestion: 'paralelos;',
+          },
+          {
+            excerpt: 'e',
+            description: 'Adicionar vírgula',
+            suggestion: 'e,',
+          },
+          {
+            excerpt: 'consequentimente',
+            description: 'Corrigir ortografia ou concordância e adicionar vírgula',
+            suggestion: 'consequentemente,',
+          },
+        ],
+      },
+      {
+        original: 'O sistema, parou ontem.',
+        corrected: 'O sistema parou ontem.',
+        expected: [{ excerpt: 'sistema,', description: 'Remover vírgula', suggestion: 'sistema' }],
+      },
+      {
+        original: 'inicio com amanha e café ?',
+        corrected: 'Início com amanhã e café?',
+        expected: [
+          {
+            excerpt: 'inicio',
+            description: 'Corrigir maiúscula e acentuação',
+            suggestion: 'Início',
+          },
+          { excerpt: 'amanha', description: 'Corrigir acentuação', suggestion: 'amanhã' },
+          {
+            excerpt: ' ?',
+            description: 'Remover espaço antes da pontuação',
+            suggestion: '?',
+          },
+        ],
+      },
+      {
+        original: 'testando agora  este texto',
+        corrected: 'Testando agora este texto.',
+        expected: [
+          {
+            excerpt: 'testando',
+            description: 'Corrigir inicial maiúscula',
+            suggestion: 'Testando',
+          },
+          { excerpt: '  ', description: 'Remover espaço extra', suggestion: ' ' },
+          { excerpt: 'texto', description: 'Adicionar ponto final', suggestion: 'texto.' },
+        ],
+      },
+      {
+        original: 'Eu vi o o gato.',
+        corrected: 'Eu vi o gato.',
+        expected: [{ excerpt: 'o ', description: 'Remover trecho redundante', suggestion: '' }],
+      },
+    ];
+
+    for (const tc of cases) {
+      const spans = computeErrorSpansFromDiff(tc.original, tc.corrected);
+      expect(
+        spans.map((s) => ({
+          excerpt: tc.original.slice(s.start, s.end),
+          description: s.description,
+          suggestion: s.suggestion,
+        }))
+      ).toEqual(tc.expected);
+    }
+
+    expect(describeTextCorrection('o o', 'o')).toBe('Remover palavra repetida');
+    expect(describeTextCorrection(',aqui', ', aqui')).toBe('Adicionar espaço após a pontuação');
   });
 });

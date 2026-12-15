@@ -15,6 +15,9 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const UNDERLINE_SVG_HEIGHT_PX = 4;
 const UNDERLINE_VERTICAL_OFFSET_PX = 1;
 const MAX_RENDERED_RECTS = 200;
+const HIT_HORIZONTAL_PADDING_PX = 2;
+const HIT_TOP_PADDING_PX = 2;
+const HIT_BOTTOM_PADDING_PX = 5;
 
 const MIRROR_STYLE_PROPS: readonly string[] = [
   'boxSizing',
@@ -42,12 +45,22 @@ const MIRROR_STYLE_PROPS: readonly string[] = [
   'borderStyle',
 ];
 
-interface ClippedTextBox {
+export interface ViewportTextBox {
   readonly left: number;
   readonly top: number;
   readonly width: number;
   readonly height: number;
   readonly bottom: number;
+}
+
+interface MeasuredSpanBox extends ViewportTextBox {
+  readonly spanIndex: number;
+}
+
+export interface IssueHitResult {
+  readonly issueIndex: number;
+  readonly issue: SpellcheckWordSpan;
+  readonly rect: ViewportTextBox;
 }
 
 export interface OverlayRenderOptions {
@@ -70,8 +83,9 @@ interface LayerGeometrySnapshot {
 
 function clipBoxToBounds(
   rect: Pick<DOMRectReadOnly, 'left' | 'right' | 'top' | 'bottom' | 'width' | 'height'>,
-  bounds: Pick<DOMRectReadOnly, 'left' | 'right' | 'top' | 'bottom'>
-): ClippedTextBox | null {
+  bounds: Pick<DOMRectReadOnly, 'left' | 'right' | 'top' | 'bottom'>,
+  spanIndex: number
+): MeasuredSpanBox | null {
   if (rect.width <= 0 || rect.height <= 0) {
     return null;
   }
@@ -82,17 +96,18 @@ function clipBoxToBounds(
   if (right - left < 2 || bottom - top < 2) {
     return null;
   }
-  return { left, top, width: right - left, height: bottom - top, bottom };
+  return { spanIndex, left, top, width: right - left, height: bottom - top, bottom };
 }
 
 function collectBoxesFromRange(
   range: Range,
   bounds: Pick<DOMRectReadOnly, 'left' | 'right' | 'top' | 'bottom'>,
-  target: ClippedTextBox[]
+  spanIndex: number,
+  target: MeasuredSpanBox[]
 ): void {
   const clientRects = range.getClientRects();
   for (const rect of Array.from(clientRects)) {
-    const clipped = clipBoxToBounds(rect, bounds);
+    const clipped = clipBoxToBounds(rect, bounds, spanIndex);
     if (clipped) {
       target.push(clipped);
       if (target.length >= MAX_RENDERED_RECTS) {
@@ -120,7 +135,7 @@ function createDashedLine(
 }
 
 function createStraightUnderlineSvg(
-  box: ClippedTextBox,
+  box: MeasuredSpanBox,
   theme: UnderlineTheme,
   doc: Document
 ): SVGSVGElement {
@@ -131,6 +146,7 @@ function createStraightUnderlineSvg(
   svg.setAttribute('width', String(width));
   svg.setAttribute('height', String(UNDERLINE_SVG_HEIGHT_PX));
   svg.setAttribute('viewBox', `0 0 ${String(width)} ${String(UNDERLINE_SVG_HEIGHT_PX)}`);
+  svg.setAttribute('data-issue-index', String(box.spanIndex));
   svg.setAttribute('data-underline-profile', theme.profile);
   svg.setAttribute('data-underline-color', theme.underlineColor);
   svg.setAttribute('data-underline-pattern', theme.pattern);
@@ -157,7 +173,7 @@ function createStraightUnderlineSvg(
 }
 
 function createHighlightMark(
-  box: ClippedTextBox,
+  box: ViewportTextBox,
   theme: UnderlineTheme,
   doc: Document
 ): HTMLDivElement {
@@ -257,11 +273,31 @@ function applyLayerTranslation(
   layer: HTMLDivElement,
   geo: LayerGeometrySnapshot,
   fieldRect: DOMRectReadOnly
-): void {
+): { readonly dx: number; readonly dy: number } {
   const dx = Math.round(fieldRect.left - geo.anchorLeft);
   const dy = Math.round(fieldRect.top - geo.anchorTop);
   layer.style.transform =
     dx === 0 && dy === 0 ? '' : `translate3d(${String(dx)}px, ${String(dy)}px, 0)`;
+  return { dx, dy };
+}
+
+function translateViewportBox(box: ViewportTextBox, dx: number, dy: number): ViewportTextBox {
+  return {
+    left: box.left + dx,
+    top: box.top + dy,
+    width: box.width,
+    height: box.height,
+    bottom: box.bottom + dy,
+  };
+}
+
+function isPointWithinBox(localX: number, localY: number, box: ViewportTextBox): boolean {
+  return (
+    localX >= box.left - HIT_HORIZONTAL_PADDING_PX &&
+    localX <= box.left + box.width + HIT_HORIZONTAL_PADDING_PX &&
+    localY >= box.top - HIT_TOP_PADDING_PX &&
+    localY <= box.bottom + HIT_BOTTOM_PADDING_PX
+  );
 }
 
 export class UnderlineOverlay {
@@ -273,6 +309,10 @@ export class UnderlineOverlay {
   private theme: UnderlineTheme = COLOR_VISION_THEMES.default;
   private underlineGeo: LayerGeometrySnapshot | null = null;
   private highlightGeo: LayerGeometrySnapshot | null = null;
+  private renderedBoxes: readonly MeasuredSpanBox[] = [];
+  private renderedIssues: readonly SpellcheckWordSpan[] = [];
+  private underlineTranslateDx = 0;
+  private underlineTranslateDy = 0;
   private lastMirrorField: HTMLInputElement | HTMLTextAreaElement | null = null;
   private lastMirrorWidth = -1;
   private lastMirrorHeight = -1;
@@ -314,11 +354,46 @@ export class UnderlineOverlay {
 
   public clear(): void {
     this.underlineGeo = null;
+    this.renderedBoxes = [];
+    this.renderedIssues = [];
+    this.underlineTranslateDx = 0;
+    this.underlineTranslateDy = 0;
     this.lastMirrorField = null;
     this.element.style.transform = '';
     this.element.replaceChildren();
     this.element.setAttribute('data-issue-count', '0');
     this.mirrorEl.textContent = '';
+  }
+
+  public hitTestIssueAtPoint(clientX: number, clientY: number): IssueHitResult | null {
+    if (this.renderedBoxes.length === 0 || this.renderedIssues.length === 0) {
+      return null;
+    }
+    const localX = clientX - this.underlineTranslateDx;
+    const localY = clientY - this.underlineTranslateDy;
+    for (const box of this.renderedBoxes) {
+      if (!isPointWithinBox(localX, localY, box)) {
+        continue;
+      }
+      const issue = this.renderedIssues[box.spanIndex];
+      if (!issue) {
+        continue;
+      }
+      return {
+        issueIndex: box.spanIndex,
+        issue,
+        rect: translateViewportBox(box, this.underlineTranslateDx, this.underlineTranslateDy),
+      };
+    }
+    return null;
+  }
+
+  public getIssueAnchorRect(issueIndex: number): ViewportTextBox | null {
+    const box = this.renderedBoxes.find((candidate) => candidate.spanIndex === issueIndex);
+    if (!box) {
+      return null;
+    }
+    return translateViewportBox(box, this.underlineTranslateDx, this.underlineTranslateDy);
   }
 
   public clearHighlights(): void {
@@ -359,12 +434,18 @@ export class UnderlineOverlay {
         contentVersion
       )
     ) {
-      applyLayerTranslation(this.element, this.underlineGeo, fieldRect);
+      const shift = applyLayerTranslation(this.element, this.underlineGeo, fieldRect);
+      this.underlineTranslateDx = shift.dx;
+      this.underlineTranslateDy = shift.dy;
       return;
     }
 
     this.element.style.transform = '';
+    this.underlineTranslateDx = 0;
+    this.underlineTranslateDy = 0;
     const boxes = this.measureFieldSpanBoxes(field, fieldRect, issues);
+    this.renderedBoxes = boxes;
+    this.renderedIssues = issues;
     const nodes = boxes.map((box) => createStraightUnderlineSvg(box, this.theme, this.doc));
     this.element.replaceChildren(...nodes);
     this.element.setAttribute('data-color-profile', this.theme.profile);
@@ -423,7 +504,7 @@ export class UnderlineOverlay {
     field: EditableFieldElement,
     fieldRect: DOMRectReadOnly,
     spans: readonly SpellcheckWordSpan[]
-  ): ClippedTextBox[] {
+  ): MeasuredSpanBox[] {
     if (fieldRect.width <= 0 || fieldRect.height <= 0) {
       return [];
     }
@@ -436,11 +517,15 @@ export class UnderlineOverlay {
     field: HTMLElement,
     fieldRect: DOMRectReadOnly,
     spans: readonly SpellcheckWordSpan[]
-  ): ClippedTextBox[] {
+  ): MeasuredSpanBox[] {
     const segments = collectEditableSegments(field);
-    const boxes: ClippedTextBox[] = [];
+    const boxes: MeasuredSpanBox[] = [];
 
-    for (const span of spans) {
+    for (let idx = 0; idx < spans.length; idx += 1) {
+      const span = spans[idx];
+      if (!span) {
+        continue;
+      }
       const startPos = locateEditableTextPosition(segments, span.start);
       const endPos = locateEditableTextPosition(segments, span.end);
       if (!startPos || !endPos) {
@@ -449,7 +534,30 @@ export class UnderlineOverlay {
       const range = this.doc.createRange();
       range.setStart(startPos.node, startPos.localOffset);
       range.setEnd(endPos.node, endPos.localOffset);
-      collectBoxesFromRange(range, fieldRect, boxes);
+      collectBoxesFromRange(range, fieldRect, idx, boxes);
+      if (boxes.length >= MAX_RENDERED_RECTS) {
+        break;
+      }
+    }
+    return boxes;
+  }
+
+  private collectFormTextBoxes(
+    textNode: Text,
+    fieldRect: DOMRectReadOnly,
+    spans: readonly SpellcheckWordSpan[]
+  ): MeasuredSpanBox[] {
+    const boxes: MeasuredSpanBox[] = [];
+    const maxLen = textNode.data.length;
+    for (let idx = 0; idx < spans.length; idx += 1) {
+      const span = spans[idx];
+      if (!span || span.start < 0 || span.end > maxLen || span.end <= span.start) {
+        continue;
+      }
+      const range = this.doc.createRange();
+      range.setStart(textNode, span.start);
+      range.setEnd(textNode, span.end);
+      collectBoxesFromRange(range, fieldRect, idx, boxes);
       if (boxes.length >= MAX_RENDERED_RECTS) {
         break;
       }
@@ -461,7 +569,7 @@ export class UnderlineOverlay {
     field: HTMLInputElement | HTMLTextAreaElement,
     fieldRect: DOMRectReadOnly,
     spans: readonly SpellcheckWordSpan[]
-  ): ClippedTextBox[] {
+  ): MeasuredSpanBox[] {
     const roundedWidth = Math.round(fieldRect.width);
     const roundedHeight = Math.round(fieldRect.height);
     if (
@@ -477,23 +585,8 @@ export class UnderlineOverlay {
     syncMirrorGeometry(this.mirrorEl, field, fieldRect);
     this.mirrorEl.textContent = field.value;
     const textNode = this.mirrorEl.firstChild;
-    const boxes: ClippedTextBox[] = [];
-
-    if (textNode instanceof Text) {
-      const maxLen = textNode.data.length;
-      for (const span of spans) {
-        if (span.start < 0 || span.end > maxLen || span.end <= span.start) {
-          continue;
-        }
-        const range = this.doc.createRange();
-        range.setStart(textNode, span.start);
-        range.setEnd(textNode, span.end);
-        collectBoxesFromRange(range, fieldRect, boxes);
-        if (boxes.length >= MAX_RENDERED_RECTS) {
-          break;
-        }
-      }
-    }
+    const boxes =
+      textNode instanceof Text ? this.collectFormTextBoxes(textNode, fieldRect, spans) : [];
 
     // Nunca manter o texto do usuário retido no DOM auxiliar após medir
     this.mirrorEl.textContent = '';

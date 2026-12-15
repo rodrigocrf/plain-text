@@ -1,4 +1,8 @@
-import { DOUBLE_CLICK_DEBOUNCE_MS, type UnderlineTheme } from '@/shared/constants';
+import {
+  DOUBLE_CLICK_DEBOUNCE_MS,
+  SINGLE_CLICK_PREVIEW_DELAY_MS,
+  type UnderlineTheme,
+} from '@/shared/constants';
 import { createStateIcon, type TriggerVisualState } from '@/content/ui/icons';
 import type { AnchorCoords } from '@/content/ui/tooltip';
 
@@ -7,7 +11,7 @@ const OUTSIDE_GAP_PX = 6;
 const VIEWPORT_MARGIN_PX = 4;
 
 const STATE_ARIA_LABELS: Readonly<Record<TriggerVisualState, string>> = {
-  idle: 'Plain Text: dê dois cliques para revisar ortografia e pontuação',
+  idle: 'Plain Text: 1 clique para ver ajustes, 2 cliques para revisar',
   loading: 'Plain Text: revisando texto...',
   success: 'Plain Text: revisão concluída',
   error: 'Plain Text: erro na revisão',
@@ -81,18 +85,21 @@ export class TriggerButton {
   private issueCount = 0;
   private analyzing = false;
   private lastTriggeredAtMs = 0;
+  private singleClickTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     parent: HTMLElement,
     onDoubleClick: () => void,
     doc: Document = document,
-    onWarmup?: () => void
+    onWarmup?: () => void,
+    onSingleClick?: () => void
   ) {
     this.doc = doc;
     this.element = doc.createElement('button');
     this.element.type = 'button';
     this.element.className = 'pt-trigger';
     this.element.setAttribute('data-plain-text-trigger', 'true');
+    this.element.setAttribute('aria-expanded', 'false');
     this.element.hidden = true;
 
     this.iconSlot = doc.createElement('span');
@@ -107,7 +114,15 @@ export class TriggerButton {
     this.element.appendChild(this.badgeEl);
 
     this.setState('idle');
+    this.bindInteractionListeners(onDoubleClick, onWarmup, onSingleClick);
+    parent.appendChild(this.element);
+  }
 
+  private bindInteractionListeners(
+    onDoubleClick: () => void,
+    onWarmup?: () => void,
+    onSingleClick?: () => void
+  ): void {
     // Mantém foco e seleção no campo de texto da página
     this.element.addEventListener('mousedown', (event) => {
       event.preventDefault();
@@ -125,13 +140,46 @@ export class TriggerButton {
       );
     }
 
+    if (onSingleClick) {
+      this.element.addEventListener('click', (event) => {
+        this.handleSingleClickEvent(event, onSingleClick);
+      });
+    }
+
     this.element.addEventListener('dblclick', (event) => {
       event.preventDefault();
       event.stopPropagation();
+      this.clearSingleClickTimer();
       this.handleDoubleClick(onDoubleClick);
     });
+  }
 
-    parent.appendChild(this.element);
+  private handleSingleClickEvent(event: MouseEvent, onSingleClick: () => void): void {
+    if (this.state === 'loading') {
+      return;
+    }
+    if (event.detail >= 2) {
+      this.clearSingleClickTimer();
+      return;
+    }
+    this.clearSingleClickTimer();
+    if (event.detail === 0) {
+      onSingleClick();
+      return;
+    }
+    this.singleClickTimer = setTimeout(() => {
+      this.singleClickTimer = null;
+      if (this.state !== 'loading') {
+        onSingleClick();
+      }
+    }, SINGLE_CLICK_PREVIEW_DELAY_MS);
+  }
+
+  private clearSingleClickTimer(): void {
+    if (this.singleClickTimer !== null) {
+      clearTimeout(this.singleClickTimer);
+      this.singleClickTimer = null;
+    }
   }
 
   private handleDoubleClick(onDoubleClick: () => void): void {
@@ -147,7 +195,12 @@ export class TriggerButton {
   }
 
   public resetDebounce(): void {
+    this.clearSingleClickTimer();
     this.lastTriggeredAtMs = 0;
+  }
+
+  public setExpanded(expanded: boolean): void {
+    this.element.setAttribute('aria-expanded', expanded ? 'true' : 'false');
   }
 
   public setState(nextState: TriggerVisualState): void {
@@ -156,6 +209,9 @@ export class TriggerButton {
     this.element.setAttribute('aria-busy', nextState === 'loading' ? 'true' : 'false');
     if (nextState !== 'idle') {
       this.setAnalyzing(false);
+    }
+    if (nextState === 'loading') {
+      this.clearSingleClickTimer();
     }
     this.iconSlot.replaceChildren(createStateIcon(nextState, this.doc));
     this.syncBadgeVisibility();
@@ -194,7 +250,7 @@ export class TriggerButton {
       const plural = this.issueCount === 1 ? 'possível ajuste' : 'possíveis ajustes';
       this.element.setAttribute(
         'aria-label',
-        `Plain Text: ${String(this.issueCount)} ${plural} — dê dois cliques para revisar`
+        `Plain Text: ${String(this.issueCount)} ${plural} — 1 clique para ver detalhes, 2 cliques para corrigir`
       );
       return;
     }
@@ -220,6 +276,7 @@ export class TriggerButton {
   }
 
   public hide(): void {
+    this.clearSingleClickTimer();
     this.element.hidden = true;
   }
 

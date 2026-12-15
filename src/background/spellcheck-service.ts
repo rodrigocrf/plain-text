@@ -63,7 +63,12 @@ function appendShiftedSpans(
     if (target.length >= MAX_TOTAL_SPELLCHECK_ISSUES) {
       return;
     }
-    target.push({ start: span.start + offset, end: span.end + offset });
+    target.push({
+      start: span.start + offset,
+      end: span.end + offset,
+      ...(span.description !== undefined ? { description: span.description } : {}),
+      ...(span.suggestion !== undefined ? { suggestion: span.suggestion } : {}),
+    });
   }
 }
 

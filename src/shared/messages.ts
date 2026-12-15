@@ -44,6 +44,8 @@ export interface PreviewRevisionRequest {
 export interface SpellcheckWordSpan {
   readonly start: number;
   readonly end: number;
+  readonly description?: string;
+  readonly suggestion?: string;
 }
 
 export interface GetPublicConfigRequest {

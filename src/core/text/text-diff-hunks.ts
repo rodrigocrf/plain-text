@@ -1,7 +1,17 @@
+import { describeTextCorrection, truncateExcerpt } from '@/core/text/correction-describer';
+import { MAX_ISSUE_DESCRIPTION_CHARS, MAX_ISSUE_SUGGESTION_CHARS } from '@/shared/constants';
+
 export interface TextDiffHunk {
   readonly start: number;
   readonly end: number;
   readonly replacement: string;
+}
+
+export interface DescribedTextSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly description: string;
+  readonly suggestion?: string;
 }
 
 interface PositionedToken {
@@ -375,21 +385,96 @@ export function mergeTextSpans(spans: readonly TextSpan[]): TextSpan[] {
   return merged;
 }
 
-export function computeErrorSpansFromDiff(original: string, corrected: string): TextSpan[] {
-  const hunks = computeTextDiffHunks(original, corrected);
-  const rawSpans: TextSpan[] = [];
+interface AnchoredHunkGroup {
+  readonly start: number;
+  readonly end: number;
+  readonly hunks: TextDiffHunk[];
+}
 
-  for (const hunk of hunks) {
-    if (hunk.end > hunk.start) {
-      rawSpans.push(expandNarrowSymbolSpan(original, hunk.start, hunk.end));
+function resolveHunkAnchorSpan(original: string, hunk: TextDiffHunk): TextSpan | null {
+  if (hunk.end > hunk.start) {
+    return expandNarrowSymbolSpan(original, hunk.start, hunk.end);
+  }
+  return expandZeroWidthSpan(original, hunk.start);
+}
+
+function mergeAnchoredHunkGroups(groups: readonly AnchoredHunkGroup[]): AnchoredHunkGroup[] {
+  const sorted = [...groups]
+    .filter((g) => g.end > g.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const merged: AnchoredHunkGroup[] = [];
+  for (const group of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && group.start < prev.end) {
+      merged[merged.length - 1] = {
+        start: prev.start,
+        end: Math.max(prev.end, group.end),
+        hunks: [...prev.hunks, ...group.hunks],
+      };
     } else {
-      const anchored = expandZeroWidthSpan(original, hunk.start);
-      if (anchored) {
-        rawSpans.push(anchored);
-      }
+      merged.push({ start: group.start, end: group.end, hunks: [...group.hunks] });
     }
   }
-  return mergeTextSpans(rawSpans);
+  return merged;
+}
+
+function buildDescribedErrorSpan(original: string, group: AnchoredHunkGroup): DescribedTextSpan {
+  const sortedHunks = [...group.hunks].sort((a, b) => a.start - b.start || a.end - b.end);
+  let patchStart = group.start;
+  let patchEnd = group.end;
+  for (const hunk of sortedHunks) {
+    if (hunk.start < patchStart) {
+      patchStart = hunk.start;
+    }
+    if (hunk.end > patchEnd) {
+      patchEnd = hunk.end;
+    }
+  }
+
+  let cursor = patchStart;
+  let replacement = '';
+  for (const hunk of sortedHunks) {
+    if (hunk.start < cursor) {
+      continue;
+    }
+    replacement += original.slice(cursor, hunk.start);
+    replacement += hunk.replacement;
+    cursor = hunk.end;
+  }
+  replacement += original.slice(cursor, patchEnd);
+
+  const originalExcerpt = original.slice(patchStart, patchEnd);
+  const description = truncateExcerpt(
+    describeTextCorrection(originalExcerpt, replacement),
+    MAX_ISSUE_DESCRIPTION_CHARS
+  );
+  if (replacement === originalExcerpt) {
+    return { start: group.start, end: group.end, description };
+  }
+  return {
+    start: group.start,
+    end: group.end,
+    description,
+    suggestion: truncateExcerpt(replacement, MAX_ISSUE_SUGGESTION_CHARS),
+  };
+}
+
+export function computeErrorSpansFromDiff(
+  original: string,
+  corrected: string
+): DescribedTextSpan[] {
+  const hunks = computeTextDiffHunks(original, corrected);
+  const groups: AnchoredHunkGroup[] = [];
+
+  for (const hunk of hunks) {
+    const anchor = resolveHunkAnchorSpan(original, hunk);
+    if (anchor) {
+      groups.push({ start: anchor.start, end: anchor.end, hunks: [hunk] });
+    }
+  }
+
+  return mergeAnchoredHunkGroups(groups).map((group) => buildDescribedErrorSpan(original, group));
 }
 
 function trimHighlightBounds(text: string, start: number, end: number): TextSpan | null {

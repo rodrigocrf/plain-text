@@ -1,6 +1,8 @@
 import type { SpellChecker } from '@/core/spellcheck/hunspell-checker';
 import type { SpellcheckWordSpan } from '@/shared/messages';
 
+export const SPELLING_ISSUE_DESCRIPTION = 'Possível erro de ortografia ou acentuação';
+
 const IGNORED_SPAN_PATTERN =
   /https?:\/\/\S+|www\.\S+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|[@#][\p{L}\p{N}_-]+|\b[\p{L}\p{N}]+\.(?:com|org|net|gov|edu|io|dev|br|app|ai)\b/giu;
 
@@ -103,7 +105,7 @@ export function findMisspelledWordSpans(text: string, checker: SpellChecker): Sp
       !shouldSkipToken(text, token, start) &&
       !checker.isWordCorrect(token)
     ) {
-      issues.push({ start, end });
+      issues.push({ start, end, description: SPELLING_ISSUE_DESCRIPTION });
       if (issues.length >= MAX_ISSUES_PER_CHECK) {
         break;
       }

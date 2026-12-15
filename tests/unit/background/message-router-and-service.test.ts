@@ -364,7 +364,7 @@ describe('messages, message-router e revision-service', () => {
     expect(res).toEqual({
       ok: true,
       requestId: 'sc-1',
-      issues: [{ start: 6, end: 13 }],
+      issues: [{ start: 6, end: 13, description: 'Possível erro de ortografia ou acentuação' }],
     });
 
     // Conteúdo com chave/cartão sensível não deve ser processado nem gerar spans
@@ -703,7 +703,9 @@ describe('messages, message-router e revision-service', () => {
       text: 'Primeira linha ok.\nSegunda linha corrije.',
       senderHostname: 'app.exemplo.com',
     });
-    expect(firstIssues).toEqual([{ start: 33, end: 40 }]);
+    expect(firstIssues).toEqual([
+      { start: 33, end: 40, description: 'Possível erro de ortografia ou acentuação' },
+    ]);
     const callsAfterFirst = isWordCorrectSpy.mock.calls.length;
 
     // Altera apenas a 2ª linha; 1ª linha vem do cache sem chamar o checker para ela
@@ -711,7 +713,9 @@ describe('messages, message-router e revision-service', () => {
       text: 'Primeira linha ok.\nNova linha corrije.',
       senderHostname: 'app.exemplo.com',
     });
-    expect(secondIssues).toEqual([{ start: 30, end: 37 }]);
+    expect(secondIssues).toEqual([
+      { start: 30, end: 37, description: 'Possível erro de ortografia ou acentuação' },
+    ]);
     const deltaCalls = isWordCorrectSpy.mock.calls.length - callsAfterFirst;
     expect(deltaCalls).toBeLessThan(callsAfterFirst);
   });
@@ -814,6 +818,16 @@ describe('messages, message-router e revision-service', () => {
         'e',
         'consequentimente',
       ]);
+      expect(previewRes.issues.map((s) => s.suggestion)).toEqual([
+        'paralelos;',
+        'e,',
+        'consequentemente,',
+      ]);
+      expect(previewRes.issues.map((s) => s.description)).toEqual([
+        'Trocar vírgula por ponto e vírgula',
+        'Adicionar vírgula',
+        'Corrigir ortografia ou concordância e adicionar vírgula',
+      ]);
       expect('correctedText' in previewRes).toBe(false);
     }
 
@@ -904,14 +918,96 @@ describe('messages, message-router e revision-service', () => {
     );
     const firstResult = await firstPreview;
     expect(signals[0]?.aborted).toBe(true);
+    // Cancelamento por texto mais recente NÃO deve impor retryAfterMs/backoff artificial
     expect(firstResult).toEqual({
       ok: true,
       requestId: 'pv-old',
       issues: [],
       source: 'skipped',
-      retryAfterMs: 15_000,
     });
     expect(secondPreview?.ok).toBe(true);
+  });
+
+  it('recupera de uma falha transitória HTTP 503 em PREVIEW_REVISION via 1 retry rápido', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-15T11:36:00.000Z',
+        },
+      },
+    };
+
+    let attempts = 0;
+    const flakyFetch = vi.fn<typeof fetch>(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return Promise.resolve(new Response('{"error":{"status":"UNAVAILABLE"}}', { status: 503 }));
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        correctedText:
+                          'Esse contato é do setor de manutenção, amigo; vou te enviar o contato do setor de vendas.',
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+      );
+    });
+
+    const storage = createInMemoryStorageService(consentedSettings, 'demo-key');
+    const rateLimiter = new SlidingWindowRateLimiter({
+      store: new InMemoryRateLimitStore(),
+      maxRequests: 15,
+      windowMs: 60_000,
+    });
+    const revisionService = new RevisionService({
+      storage,
+      rateLimiter,
+      fetchImpl: flakyFetch,
+      sleepImpl: () => Promise.resolve(),
+    });
+    const routerDeps: MessageRouterDeps = {
+      runtimeId: RUNTIME_ID,
+      allowLocalhostHttp: false,
+      storage,
+      revisionService,
+      openOptionsPage: () => Promise.resolve(),
+    };
+
+    const original =
+      'Esse contato é do setor de manutenção, amigo, vou te enviar o contato do setor de vendas.';
+    const res = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-503-retry',
+        text: original,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      routerDeps
+    );
+    expect(attempts).toBe(2);
+    expect(res?.ok).toBe(true);
+    if (res && res.ok && 'source' in res) {
+      expect(res.source).toBe('ai');
+      expect(res.issues.map((s) => original.slice(s.start, s.end))).toEqual(['amigo,']);
+    }
   });
 
   it('reserva cota do rate limiter para REVISE_TEXT explícito quando pré-análises atingem o teto brando', async () => {

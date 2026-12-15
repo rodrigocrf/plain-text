@@ -606,4 +606,367 @@ describe('field-detector e UI em Shadow DOM', () => {
 
     cleanup();
   });
+
+  it('detecta mutações DOM de editores Lexical sem evento input nativo, reagenda após backoff e reseta estado error ao editar', async () => {
+    const lexical = document.createElement('div');
+    lexical.setAttribute('contenteditable', 'true');
+    lexical.setAttribute('data-lexical-editor', 'true');
+    mockVisibleRect(lexical);
+    document.body.appendChild(lexical);
+
+    const original =
+      'Esse contato é do setor de manutenção, amigo, vou te enviar o contato do setor de vendas.';
+    let previewCalls = 0;
+    const aiPreviewSpy = vi.fn(() => {
+      previewCalls += 1;
+      if (previewCalls === 1) {
+        return Promise.resolve({
+          source: 'skipped' as const,
+          issues: [],
+          retryAfterMs: 35,
+        });
+      }
+      const amigoStart = original.indexOf('amigo,');
+      return Promise.resolve({
+        source: 'ai' as const,
+        issues: [{ start: amigoStart, end: amigoStart + 'amigo,'.length }],
+      });
+    });
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 15,
+      aiPreviewDebounceMs: 25,
+      aiPreviewSentenceEndDebounceMs: 15,
+      spellcheckFetcher: () => Promise.resolve([]),
+      aiPreviewFetcher: aiPreviewSpy,
+      onRevisionRequested: () =>
+        Promise.resolve({
+          ok: false as const,
+          error: createRevisionError('NETWORK_ERROR', true),
+        }),
+    });
+
+    const shadow = getOpenShadowRoot();
+    lexical.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+
+    // Simula reconciliação Lexical após beforeinput.preventDefault() (SEM disparar evento input)
+    const p = document.createElement('p');
+    const span = document.createElement('span');
+    span.setAttribute('data-lexical-text', 'true');
+    span.textContent = original;
+    p.appendChild(span);
+    lexical.replaceChildren(p);
+
+    // 1ª pré-análise faz skip com backoff curto -> reagenda automaticamente e exibe badge 1
+    await vi.waitFor(
+      () => {
+        expect(badge.hidden).toBe(false);
+        expect(badge.textContent).toBe('1');
+      },
+      { timeout: 1_500 }
+    );
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(2);
+
+    // Mutação apenas de atributo/classe sem alterar texto NÃO deve disparar nova chamada
+    span.setAttribute('data-dummy', '1');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(2);
+
+    // Simula erro transitório no duplo clique -> botão entra em 'error' e oculta badge; editar volta para 'idle'
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(trigger.getAttribute('data-state')).toBe('error');
+    });
+    expect(badge.hidden).toBe(true);
+
+    span.textContent = `${original} Obrigado.`;
+    await vi.waitFor(
+      () => {
+        expect(trigger.getAttribute('data-state')).toBe('idle');
+        expect(badge.hidden).toBe(false);
+      },
+      { timeout: 1_500 }
+    );
+
+    cleanup();
+  });
+
+  it('antecipa a pré-análise por IA imediatamente no pointerenter do ícone quando ainda pendente', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai chegar';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const aiPreviewSpy = vi.fn(() =>
+      Promise.resolve({
+        source: 'ai' as const,
+        issues: [
+          { start: 0, end: 3 },
+          { start: 4, end: 7 },
+        ],
+      })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 5_000,
+      aiPreviewDebounceMs: 5_000,
+      spellcheckFetcher: () => Promise.resolve([]),
+      aiPreviewFetcher: aiPreviewSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(0);
+    trigger.dispatchEvent(new Event('pointerenter'));
+
+    await vi.waitFor(() => {
+      expect(badge.textContent).toBe('2');
+    });
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+
+    cleanup();
+  });
+
+  it('exibe caixa flutuante com breve descrição ao passar o cursor sobre o trecho com erro e mantém segurança contra XSS', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Cartuchos paralelos, e <img src=x onerror=alert(1)>';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const rectByOffset = new Map<number, DOMRect>([
+      [10, new DOMRect(60, 110, 75, 18)],
+      [23, new DOMRect(150, 110, 140, 18)],
+    ]);
+    const getClientRectsSpy = vi
+      .spyOn(Range.prototype, 'getClientRects')
+      .mockImplementation(function (this: Range) {
+        const rect = rectByOffset.get(this.startOffset);
+        const list = rect ? [rect] : [];
+        const domRectList: DOMRectList = {
+          length: list.length,
+          item: (index: number) => list[index] ?? null,
+          [Symbol.iterator]: () => list[Symbol.iterator](),
+        };
+        for (let i = 0; i < list.length; i += 1) {
+          domRectList[i] = list[i] ?? new DOMRect();
+        }
+        return domRectList;
+      });
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      spellcheckFetcher: () =>
+        Promise.resolve([
+          {
+            start: 10,
+            end: 20,
+            description: 'Trocar vírgula por ponto e vírgula',
+            suggestion: 'paralelos;',
+          },
+          {
+            start: 23,
+            end: 51,
+            description: 'Corrigir ortografia ou concordância',
+            suggestion: '<script>alert(2)</script>',
+          },
+        ]),
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      const underlineLayer = requireHtmlElement(shadow, '[data-plain-text-underlines="true"]');
+      const issueCard = requireHtmlElement(shadow, '[data-plain-text-issue-card="true"]');
+      await vi.waitFor(() => {
+        expect(underlineLayer.getAttribute('data-issue-count')).toBe('2');
+      });
+      expect(issueCard.hidden).toBe(true);
+
+      // Hover sobre o 1º trecho errado -> exibe caixa flutuante com descrição e sugestão
+      document.dispatchEvent(
+        new MouseEvent('mousemove', { bubbles: true, clientX: 90, clientY: 120 })
+      );
+      expect(issueCard.hidden).toBe(false);
+      expect(issueCard.getAttribute('data-mode')).toBe('hover');
+      expect(issueCard.textContent).toContain('paralelos,');
+      expect(issueCard.textContent).toContain('paralelos;');
+      expect(issueCard.textContent).toContain('Trocar vírgula por ponto e vírgula');
+
+      // Mousedown dentro do card preserva foco no campo
+      const cardMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      issueCard.dispatchEvent(cardMouseDown);
+      expect(cardMouseDown.defaultPrevented).toBe(true);
+
+      // Hover sobre o 2º trecho com payload HTML malicioso -> renderizado apenas como texto (0 nós img/script)
+      document.dispatchEvent(
+        new MouseEvent('mousemove', { bubbles: true, clientX: 180, clientY: 120 })
+      );
+      expect(issueCard.textContent).toContain('<img src=x onerror=alert(1)>');
+      expect(issueCard.textContent).toContain('<script>alert(2)</script>');
+      expect(issueCard.querySelector('img')).toBeNull();
+      expect(issueCard.querySelector('script')).toBeNull();
+
+      // Move o cursor para fora dos trechos -> oculta após o pequeno atraso de saída
+      document.dispatchEvent(
+        new MouseEvent('mousemove', { bubbles: true, clientX: 5, clientY: 5 })
+      );
+      await vi.waitFor(() => {
+        expect(issueCard.hidden).toBe(true);
+      });
+    } finally {
+      getClientRectsSpy.mockRestore();
+      cleanup();
+    }
+  });
+
+  it('mostra resumo do que será corrigido em 1 clique no ícone, atualiza com IA ao vivo, fecha com Escape/fora e não dispara em duplo clique', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Cartuchos paralelos, e consequentimente';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    let resolveAiPreview:
+      | ((res: {
+          readonly source: 'ai';
+          readonly issues: readonly {
+            readonly start: number;
+            readonly end: number;
+            readonly description?: string;
+            readonly suggestion?: string;
+          }[];
+        }) => void)
+      | undefined;
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const onRevision = vi.fn(() =>
+      Promise.resolve({ ok: true as const, correctionCount: 2, canUndo: true })
+    );
+    const aiPreviewSpy = vi.fn(
+      () =>
+        new Promise<{
+          readonly source: 'ai';
+          readonly issues: readonly {
+            readonly start: number;
+            readonly end: number;
+            readonly description?: string;
+            readonly suggestion?: string;
+          }[];
+        }>((resolve) => {
+          resolveAiPreview = resolve;
+        })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 5_000,
+      spellcheckFetcher: () =>
+        Promise.resolve([
+          {
+            start: 23,
+            end: 39,
+            description: 'Possível erro de ortografia ou acentuação',
+          },
+        ]),
+      aiPreviewFetcher: aiPreviewSpy,
+      onRevisionRequested: onRevision,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const issueCard = requireHtmlElement(shadow, '[data-plain-text-issue-card="true"]');
+
+    await vi.waitFor(() => {
+      expect(badge.textContent).toBe('1');
+    });
+
+    // 1 clique no ícone abre a caixa flutuante com a descrição local e aciona pré-análise por IA
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    await vi.waitFor(() => {
+      expect(issueCard.hidden).toBe(false);
+    });
+    expect(issueCard.getAttribute('data-mode')).toBe('summary');
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(issueCard.textContent).toContain('1 ajuste sugerido');
+    expect(issueCard.textContent).toContain('Possível erro de ortografia ou acentuação');
+    expect(onRevision).not.toHaveBeenCalled();
+
+    // Quando a pré-análise por IA responde enquanto o resumo está aberto, atualiza a lista ao vivo
+    resolveAiPreview?.({
+      source: 'ai',
+      issues: [
+        {
+          start: 10,
+          end: 20,
+          description: 'Trocar vírgula por ponto e vírgula',
+          suggestion: 'paralelos;',
+        },
+        {
+          start: 23,
+          end: 39,
+          description: 'Corrigir ortografia ou concordância',
+          suggestion: 'consequentemente',
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(issueCard.textContent).toContain('2 ajustes sugeridos');
+    });
+    expect(issueCard.textContent).toContain('Trocar vírgula por ponto e vírgula');
+    expect(issueCard.textContent).toContain('paralelos;');
+    expect(issueCard.textContent).toContain('consequentemente');
+
+    // Novo 1 clique no ícone fecha o resumo (toggle)
+    trigger.click();
+    expect(issueCard.hidden).toBe(true);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    // Reabre e fecha via tecla Escape
+    trigger.click();
+    expect(issueCard.hidden).toBe(false);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(issueCard.hidden).toBe(true);
+
+    // Reabre e fecha ao clicar fora (no próprio campo)
+    trigger.click();
+    expect(issueCard.hidden).toBe(false);
+    textarea.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    expect(issueCard.hidden).toBe(true);
+
+    // Duplo clique cancela o temporizador de 1 clique e aplica revisão sem abrir o resumo
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(onRevision).toHaveBeenCalledTimes(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(issueCard.hidden).toBe(true);
+
+    cleanup();
+  });
 });

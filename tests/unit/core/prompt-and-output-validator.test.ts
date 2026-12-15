@@ -10,6 +10,7 @@ describe('prompt-builder e output-validator', () => {
 
     expect(first.system).not.toContain(userInput);
     expect(first.system).toContain('REGRAS OBRIGATÓRIAS DE VÍRGULA E PONTUAÇÃO');
+    expect(first.system).toContain('Inicie sempre a primeira palavra da mensagem');
     expect(first.system).toContain('EXEMPLOS DE ENTRADA E SAÍDA ESPERADA');
     expect(first.delimiter).toMatch(/^USER_TEXT_[a-f0-9]+$/);
     expect(first.delimiter).not.toBe(second.delimiter);

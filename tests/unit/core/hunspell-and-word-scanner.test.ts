@@ -115,5 +115,28 @@ describe('HunspellChecker e word-scanner (offline pt-BR)', () => {
       '  ',
       'errro',
     ]);
+    expect(combined.map((s) => s.description)).toEqual([
+      'Iniciar frase com letra maiúscula',
+      'Remover espaço extra',
+      'Possível erro de ortografia ou acentuação',
+    ]);
+    expect(combined[0]?.suggestion).toBe('Casa');
+    expect(combined[1]?.suggestion).toBe(' ');
+    expect(combined[2]?.suggestion).toBeUndefined();
+
+    // Regra específica de acentuação sobrescreve descrição genérica de ortografia no mesmo span
+    const accentAndCaseText = 'corrije o numero amanha';
+    const accentAndCase = findLocalWritingIssues(accentAndCaseText, miniChecker);
+    const bySlice = new Map(
+      accentAndCase.map((s) => [accentAndCaseText.slice(s.start, s.end), s] as const)
+    );
+    expect(bySlice.get('corrije')?.description).toBe(
+      'Iniciar com letra maiúscula e revisar ortografia'
+    );
+    expect(bySlice.get('corrije')?.suggestion).toBeUndefined();
+    expect(bySlice.get('numero')?.description).toBe('Corrigir acentuação');
+    expect(bySlice.get('numero')?.suggestion).toBe('número');
+    expect(bySlice.get('amanha')?.description).toBe('Corrigir acentuação');
+    expect(bySlice.get('amanha')?.suggestion).toBe('amanhã');
   });
 });

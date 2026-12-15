@@ -6,7 +6,13 @@ import {
   type RevisionError,
   type RevisionErrorCode,
 } from '@/core/errors/app-error';
-import { PROTOCOL_VERSION, SUPPORTED_LANGUAGE, type ProviderId } from '@/shared/constants';
+import {
+  MAX_ISSUE_DESCRIPTION_CHARS,
+  MAX_ISSUE_SUGGESTION_CHARS,
+  PROTOCOL_VERSION,
+  SUPPORTED_LANGUAGE,
+  type ProviderId,
+} from '@/shared/constants';
 import type {
   ContentRuntimeRequest,
   PreviewRevisionSource,
@@ -171,20 +177,53 @@ function parsePublicConfig(raw: unknown): PublicConfig | null {
   };
 }
 
+function parseOptionalDescription(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  return trimmed.slice(0, MAX_ISSUE_DESCRIPTION_CHARS);
+}
+
+function parseOptionalSuggestion(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  return raw.slice(0, MAX_ISSUE_SUGGESTION_CHARS);
+}
+
+function parseSingleSpellcheckSpan(item: unknown): SpellcheckWordSpan | null {
+  if (
+    !isPlainRecord(item) ||
+    typeof item['start'] !== 'number' ||
+    typeof item['end'] !== 'number' ||
+    item['start'] < 0 ||
+    item['end'] <= item['start']
+  ) {
+    return null;
+  }
+  const description = parseOptionalDescription(item['description']);
+  const suggestion = parseOptionalSuggestion(item['suggestion']);
+  return {
+    start: item['start'],
+    end: item['end'],
+    ...(description !== undefined ? { description } : {}),
+    ...(suggestion !== undefined ? { suggestion } : {}),
+  };
+}
+
 function parseSpellcheckSpans(raw: unknown): readonly SpellcheckWordSpan[] {
   if (!Array.isArray(raw)) {
     return [];
   }
   const spans: SpellcheckWordSpan[] = [];
   for (const item of raw) {
-    if (
-      isPlainRecord(item) &&
-      typeof item['start'] === 'number' &&
-      typeof item['end'] === 'number' &&
-      item['start'] >= 0 &&
-      item['end'] > item['start']
-    ) {
-      spans.push({ start: item['start'], end: item['end'] });
+    const parsed = parseSingleSpellcheckSpan(item);
+    if (parsed) {
+      spans.push(parsed);
     }
   }
   return spans;

@@ -22,8 +22,10 @@ import type { FetchLike } from '@/providers/http-client';
 import { createAIProvider } from '@/providers/provider-registry';
 import {
   CHUNK_TARGET_CHARS,
+  MAX_RETRY_ATTEMPTS,
   PREVIEW_ERROR_BACKOFF_MS,
   PREVIEW_RATE_LIMIT_MAX_REQUESTS,
+  REALTIME_AI_PREVIEW_MAX_RETRIES,
   REALTIME_AI_PREVIEW_MIN_CHARS,
   REALTIME_AI_PREVIEW_TIMEOUT_MS,
   REQUEST_TIMEOUT_MS,
@@ -115,6 +117,7 @@ interface InFlightRevisionEntry {
   readonly promise: Promise<Result<RevisionOutput, RevisionError>>;
   readonly controller: AbortController;
   isExplicit: boolean;
+  superseded: boolean;
 }
 
 interface ProviderRunOptions {
@@ -387,6 +390,7 @@ export class RevisionService {
       return;
     }
     if (!previous.entry.isExplicit) {
+      previous.entry.superseded = true;
       previous.entry.controller.abort();
     }
     this.tabPreviewControllers.delete(tabId);
@@ -406,8 +410,9 @@ export class RevisionService {
     if (!isPreview) {
       return undefined;
     }
+    const configuredRetries = this.deps.maxRetries ?? MAX_RETRY_ATTEMPTS;
     return {
-      maxRetries: 0,
+      maxRetries: Math.min(configuredRetries, REALTIME_AI_PREVIEW_MAX_RETRIES),
       timeoutMs: Math.min(
         this.deps.timeoutMs ?? REQUEST_TIMEOUT_MS,
         REALTIME_AI_PREVIEW_TIMEOUT_MS
@@ -489,7 +494,12 @@ export class RevisionService {
       }
     });
 
-    const entry: InFlightRevisionEntry = { promise, controller, isExplicit: !isPreview };
+    const entry: InFlightRevisionEntry = {
+      promise,
+      controller,
+      isExplicit: !isPreview,
+      superseded: false,
+    };
     this.inFlightRevisions.set(cacheKey, entry);
     if (isPreview && senderTabId !== undefined) {
       this.tabPreviewControllers.set(senderTabId, { cacheKey, entry });
@@ -502,11 +512,14 @@ export class RevisionService {
     params: ReviseTextParams,
     isPreview: boolean,
     senderTabId?: number
-  ): Promise<Result<RevisionOutput, RevisionError>> {
+  ): Promise<{
+    readonly result: Result<RevisionOutput, RevisionError>;
+    readonly superseded: boolean;
+  }> {
     const cacheKey = buildTextCacheKey(settings.activeProvider, params.language, params.text);
     const cached = this.volatileCache.get(cacheKey);
     if (cached) {
-      return ok(cached);
+      return { result: ok(cached), superseded: false };
     }
 
     if (isPreview) {
@@ -520,13 +533,15 @@ export class RevisionService {
       }
       const joined = await inFlight.promise;
       if (joined.ok || isPreview) {
-        return joined;
+        return { result: joined, superseded: inFlight.superseded };
       }
-      // Se um preview coalescido falhou (ex.: sem retries ou cancelado), tenta uma revisão explícita completa
-      return this.startTrackedRevision(cacheKey, settings, params, false).promise;
+      // Se um preview coalescido falhou (ex.: cancelado ou limite de retries), tenta uma revisão explícita completa
+      const retryEntry = this.startTrackedRevision(cacheKey, settings, params, false);
+      return { result: await retryEntry.promise, superseded: false };
     }
 
-    return this.startTrackedRevision(cacheKey, settings, params, isPreview, senderTabId).promise;
+    const entry = this.startTrackedRevision(cacheKey, settings, params, isPreview, senderTabId);
+    return { result: await entry.promise, superseded: entry.superseded };
   }
 
   public async reviseText(
@@ -552,7 +567,8 @@ export class RevisionService {
       return err(preflightError);
     }
 
-    return this.executeProviderRevision(settings, params, false);
+    const execution = await this.executeProviderRevision(settings, params, false);
+    return execution.result;
   }
 
   public async previewRevision(params: PreviewRevisionParams): Promise<PreviewRevisionOutcome> {
@@ -561,9 +577,14 @@ export class RevisionService {
       return { source: 'skipped', issues: [] };
     }
 
-    const result = await this.executeProviderRevision(settings, params, true, params.senderTabId);
+    const { result, superseded } = await this.executeProviderRevision(
+      settings,
+      params,
+      true,
+      params.senderTabId
+    );
     if (!result.ok) {
-      return this.mapSkippedPreviewError(result.error);
+      return this.mapSkippedPreviewError(result.error, superseded);
     }
 
     return {
@@ -588,7 +609,13 @@ export class RevisionService {
     return this.validateProviderPreflight(settings) === null;
   }
 
-  private mapSkippedPreviewError(error: RevisionError): PreviewRevisionOutcome {
+  private mapSkippedPreviewError(
+    error: RevisionError,
+    superseded: boolean
+  ): PreviewRevisionOutcome {
+    if (superseded) {
+      return { source: 'skipped', issues: [] };
+    }
     if (error.code === 'RATE_LIMITED') {
       return {
         source: 'skipped',

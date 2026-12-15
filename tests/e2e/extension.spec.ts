@@ -493,9 +493,14 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
 
       generateCalls += 1;
       const bodyText = route.request().postData() ?? '';
-      const corrected = bodyText.includes('cartuchos paralelos')
-        ? 'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
-        : 'Testando essa joça, nós vamos todos amanhã juntos.';
+      let corrected = 'Testando essa joça, nós vamos todos amanhã juntos.';
+      if (bodyText.includes('cartuchos paralelos')) {
+        corrected =
+          'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.';
+      } else if (bodyText.includes('setor de manutenção')) {
+        corrected =
+          'Esse contato é do setor de manutenção, amigo; vou te enviar o contato do setor de vendas.';
+      }
 
       await route.fulfill({
         status: 200,
@@ -515,6 +520,7 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await page.goto(fixtureUrl);
 
     const textarea = page.locator('#plain-textarea');
+    const lexical = page.locator('#lexical-editable');
     const trigger = getShadowTrigger(page);
     const popover = getShadowPopover(page);
     const underlineLayer = page.locator('plain-text-host >> [data-plain-text-underlines="true"]');
@@ -545,6 +551,29 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await expect(firstMark).toBeVisible();
     await expect(firstMark).toHaveAttribute('data-highlight-border', '#d97706');
 
+    // Simula WhatsApp Web (Lexical) mutando DOM sem evento input nativo -> MutationObserver aciona pré-análise e mostra badge 1 antes do clique
+    await lexical.click();
+    await lexical.evaluate((el) => {
+      const p = document.createElement('p');
+      const span = document.createElement('span');
+      span.setAttribute('data-lexical-text', 'true');
+      span.textContent =
+        'Esse contato é do setor de manutenção, amigo, vou te enviar o contato do setor de vendas.';
+      p.appendChild(span);
+      el.replaceChildren(p);
+    });
+    await expect(underlineLayer).toHaveAttribute('data-issue-count', '1', { timeout: 6_000 });
+    await expect(badge).toHaveText('1');
+    const callsAfterLexicalPreview = generateCalls;
+
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(lexical.locator('[data-lexical-text="true"]')).toHaveText(
+      'Esse contato é do setor de manutenção, amigo; vou te enviar o contato do setor de vendas.'
+    );
+    await expect(popover).toContainText('1 correção');
+    expect(generateCalls).toBe(callsAfterLexicalPreview);
+
     // Desativando a pré-análise por IA nas Configurações, volta ao modo 100% offline ao digitar (0 chamadas antes do clique)
     await optionsPage.bringToFront();
     await optionsPage.locator('#realtime-ai-preview-toggle').uncheck();
@@ -554,12 +583,134 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await textarea.fill('testando essa josa nos vai tudo amanha junto.');
     await expect(underlineLayer).toHaveAttribute('data-issue-count', '4', { timeout: 6_000 });
     await expect(badge).toHaveText('4');
-    await page.waitForTimeout(1_400);
-    expect(generateCalls).toBe(1);
+    await page.waitForTimeout(1_700);
+    expect(generateCalls).toBe(callsAfterLexicalPreview);
 
     await trigger.dblclick();
     await expect(trigger).toHaveAttribute('data-state', 'success');
     await expect(textarea).toHaveValue('Testando essa joça, nós vamos todos amanhã juntos.');
-    expect(generateCalls).toBe(2);
+    expect(generateCalls).toBe(callsAfterLexicalPreview + 1);
+  });
+
+  test('exibe breve descrição do que será corrigido no hover sobre o trecho errado e com 1 clique no ícone (IA e offline)', async ({
+    context,
+    extensionId,
+    fixtureUrl,
+  }) => {
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      const url = route.request().url();
+      if (url.endsWith('/v1beta/models')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: buildGeminiSuccessResponse(
+          'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
+        ),
+      });
+    });
+
+    const page = await context.newPage();
+    await page.goto(fixtureUrl);
+
+    const trigger = getShadowTrigger(page);
+    const underlineLayer = page.locator('plain-text-host >> [data-plain-text-underlines="true"]');
+    const issueCard = page.locator('plain-text-host >> [data-plain-text-issue-card="true"]');
+
+    // 1. Modo offline em editor contenteditable (Lexical): hover no sublinhado e 1 clique no ícone
+    const lexical = page.locator('#lexical-editable');
+    await lexical.click();
+    const firstOfflineUnderline = underlineLayer.locator('svg.pt-underline-svg').first();
+    await expect(firstOfflineUnderline).toBeVisible({ timeout: 10_000 });
+
+    const offlineBox = await firstOfflineUnderline.boundingBox();
+    expect(offlineBox).not.toBeNull();
+    if (offlineBox) {
+      await page.mouse.move(offlineBox.x + offlineBox.width / 2, offlineBox.y - 4);
+    }
+    await expect(issueCard).toBeVisible();
+    await expect(issueCard).toHaveAttribute('data-mode', 'hover');
+    await expect(issueCard).toContainText('ortografia');
+
+    // 1 clique no ícone mostra todas as correções detectadas offline
+    await trigger.click();
+    await expect(issueCard).toBeVisible();
+    await expect(issueCard).toHaveAttribute('data-mode', 'summary');
+    await expect(issueCard).toContainText('ortograficu');
+    await expect(issueCard).toContainText('obijetivu');
+
+    // 2. Com IA configurada, exibe descrições exatas (pontuação + ortografia) no hover e em 1 clique no textarea
+    await configureExtensionViaOptionsPage(context, extensionId);
+    await page.bringToFront();
+
+    const textarea = page.locator('#plain-textarea');
+    await textarea.click();
+    await textarea.fill(
+      'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.'
+    );
+
+    await expect(underlineLayer).toHaveAttribute('data-issue-count', '3', { timeout: 6_000 });
+
+    // Hover sobre o 1º trecho sublinhado ("paralelos,") -> caixa flutuante acima/abaixo com descrição e sugestão
+    const firstAiUnderline = underlineLayer.locator('svg.pt-underline-svg[data-issue-index="0"]');
+    const firstAiBox = await firstAiUnderline.boundingBox();
+    expect(firstAiBox).not.toBeNull();
+    if (firstAiBox) {
+      await page.mouse.move(firstAiBox.x + firstAiBox.width / 2, firstAiBox.y - 5);
+    }
+    await expect(issueCard).toBeVisible();
+    await expect(issueCard).toHaveAttribute('data-mode', 'hover');
+    await expect(issueCard).toContainText('paralelos,');
+    await expect(issueCard).toContainText('paralelos;');
+    await expect(issueCard).toContainText('Trocar vírgula por ponto e vírgula');
+
+    // Hover sobre o 3º trecho sublinhado ("consequentimente") -> atualiza descrição no hover
+    const thirdAiUnderline = underlineLayer.locator('svg.pt-underline-svg[data-issue-index="2"]');
+    const thirdAiBox = await thirdAiUnderline.boundingBox();
+    expect(thirdAiBox).not.toBeNull();
+    if (thirdAiBox) {
+      await page.mouse.move(thirdAiBox.x + thirdAiBox.width / 2, thirdAiBox.y - 5);
+    }
+    await expect(issueCard).toContainText('consequentimente');
+    await expect(issueCard).toContainText('consequentemente,');
+    await expect(issueCard).toContainText(
+      'Corrigir ortografia ou concordância e adicionar vírgula'
+    );
+
+    // Move o cursor para fora do campo -> hover card desaparece
+    await page.mouse.move(5, 5);
+    await expect(issueCard).toBeHidden();
+
+    // 1 clique no ícone da extensão abre o resumo completo com os 3 ajustes sem alterar o texto
+    await trigger.click();
+    await expect(issueCard).toBeVisible();
+    await expect(issueCard).toHaveAttribute('data-mode', 'summary');
+    await expect(issueCard).toContainText('3 ajustes sugeridos');
+    await expect(issueCard).toContainText('Trocar vírgula por ponto e vírgula');
+    await expect(issueCard).toContainText('Adicionar vírgula');
+    await expect(issueCard).toContainText(
+      'Corrigir ortografia ou concordância e adicionar vírgula'
+    );
+    await expect(textarea).toHaveValue(
+      'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.'
+    );
+
+    // Fechar pelo botão × e aplicar normalmente com 2 cliques
+    await page.locator('plain-text-host >> [data-action="close-issue-card"]').click();
+    await expect(issueCard).toBeHidden();
+
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(issueCard).toBeHidden();
+    await expect(textarea).toHaveValue(
+      'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
+    );
   });
 });
