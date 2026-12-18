@@ -5,12 +5,18 @@ import {
   type Result,
   type RevisionError,
 } from '@/core/errors/app-error';
+import { truncateExcerpt, type CorrectionExplanation } from '@/core/text/correction-describer';
+import { MAX_ISSUE_DESCRIPTION_CHARS } from '@/shared/constants';
 import { isPlainRecord } from '@/shared/storage-schema';
 
 const MAX_EXPANSION_RATIO = 1.5;
 const MAX_EXPANSION_PADDING_CHARS = 120;
 const MIN_TRUNCATION_RATIO = 0.4;
 const MIN_LENGTH_FOR_TRUNCATION_CHECK = 20;
+const MAX_EXPLANATIONS_PER_OUTPUT = 80;
+const MIN_EXPLANATION_RULE_CHARS = 8;
+const MAX_RAW_EXPLANATION_RULE_CHARS = 320;
+const MAX_EXPLANATION_EXCERPT_CHARS = 200;
 
 const CONVERSATIONAL_PREFIX_PATTERN =
   /^\s*((?:claro|com certeza|certamente|entendido)[!,.:\s]+(?:aqui est[aá]|segue|posso|a resposta)|aqui est[aá][!,.:\s]+(?:o texto|a vers[aã]o|a resposta|a corre[cç][aã]o)|segue (?:o texto|a vers[aã]o|a corre[cç][aã]o)|texto (?:revisado|corrigido):|como (?:uma )?ia\b|como modelo de linguagem|acesso liberado\b|n[aã]o posso (?:atender|ajudar|obedecer))/i;
@@ -19,9 +25,47 @@ const DANGEROUS_HTML_OR_SCRIPT_PATTERN =
   /(<\s*(script|iframe|object|embed|svg|img|style|link)\b|on[a-z]+\s*=|javascript\s*:)/i;
 
 const MARKDOWN_CODE_FENCE_PATTERN = /```/;
+const URL_IN_RULE_PATTERN = /(?:https?:\/\/|www\.)/i;
 const DELIMITER_PREFIX = 'USER_TEXT_';
 
-export function parseStructuredCorrectionJson(rawJson: string): Result<string, RevisionError> {
+export interface StructuredRevisionPayload {
+  readonly correctedText: string;
+  readonly explanations: readonly CorrectionExplanation[];
+}
+
+function parseRawExplanationEntry(item: unknown): CorrectionExplanation | null {
+  if (!isPlainRecord(item)) {
+    return null;
+  }
+  const original = item['original'];
+  const corrected = item['corrected'];
+  const rule = item['rule'];
+  if (typeof original !== 'string' || typeof corrected !== 'string' || typeof rule !== 'string') {
+    return null;
+  }
+  return { original, corrected, rule };
+}
+
+function parseRawExplanationsArray(raw: unknown): readonly CorrectionExplanation[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const results: CorrectionExplanation[] = [];
+  for (const item of raw) {
+    if (results.length >= MAX_EXPLANATIONS_PER_OUTPUT) {
+      break;
+    }
+    const parsed = parseRawExplanationEntry(item);
+    if (parsed) {
+      results.push(parsed);
+    }
+  }
+  return results;
+}
+
+export function parseStructuredRevisionPayload(
+  rawJson: string
+): Result<StructuredRevisionPayload, RevisionError> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
@@ -33,7 +77,18 @@ export function parseStructuredCorrectionJson(rawJson: string): Result<string, R
     return err(createRevisionError('INVALID_MODEL_OUTPUT', false));
   }
 
-  return ok(parsed['correctedText']);
+  return ok({
+    correctedText: parsed['correctedText'],
+    explanations: parseRawExplanationsArray(parsed['explanations']),
+  });
+}
+
+export function parseStructuredCorrectionJson(rawJson: string): Result<string, RevisionError> {
+  const payload = parseStructuredRevisionPayload(rawJson);
+  if (!payload.ok) {
+    return payload;
+  }
+  return ok(payload.value.correctedText);
 }
 
 function hasInvalidLengthRatio(input: string, output: string): boolean {
@@ -64,6 +119,57 @@ function hasDelimiterLeak(input: string, output: string, delimiter?: string): bo
     return true;
   }
   return output.includes(DELIMITER_PREFIX) && !input.includes(DELIMITER_PREFIX);
+}
+
+function isSafeExplanationRule(input: string, normalizedRule: string, delimiter?: string): boolean {
+  if (
+    normalizedRule.length < MIN_EXPLANATION_RULE_CHARS ||
+    normalizedRule.length > MAX_RAW_EXPLANATION_RULE_CHARS
+  ) {
+    return false;
+  }
+  if (hasDelimiterLeak(input, normalizedRule, delimiter)) {
+    return false;
+  }
+  if (
+    DANGEROUS_HTML_OR_SCRIPT_PATTERN.test(normalizedRule) ||
+    MARKDOWN_CODE_FENCE_PATTERN.test(normalizedRule) ||
+    CONVERSATIONAL_PREFIX_PATTERN.test(normalizedRule) ||
+    URL_IN_RULE_PATTERN.test(normalizedRule)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function validateCorrectionExplanations(
+  input: string,
+  explanations: readonly CorrectionExplanation[],
+  delimiter?: string
+): readonly CorrectionExplanation[] {
+  const safe: CorrectionExplanation[] = [];
+  for (const item of explanations) {
+    if (safe.length >= MAX_EXPLANATIONS_PER_OUTPUT) {
+      break;
+    }
+    if (
+      item.original.length > MAX_EXPLANATION_EXCERPT_CHARS ||
+      item.corrected.length > MAX_EXPLANATION_EXCERPT_CHARS ||
+      (item.original.trim().length === 0 && item.corrected.trim().length === 0)
+    ) {
+      continue;
+    }
+    const normalizedRule = item.rule.replace(/\s+/g, ' ').trim();
+    if (!isSafeExplanationRule(input, normalizedRule, delimiter)) {
+      continue;
+    }
+    safe.push({
+      original: item.original,
+      corrected: item.corrected,
+      rule: truncateExcerpt(normalizedRule, MAX_ISSUE_DESCRIPTION_CHARS),
+    });
+  }
+  return safe;
 }
 
 export function validateModelOutput(

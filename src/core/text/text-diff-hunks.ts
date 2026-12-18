@@ -1,4 +1,9 @@
-import { describeTextCorrection, truncateExcerpt } from '@/core/text/correction-describer';
+import {
+  describeTextCorrection,
+  truncateExcerpt,
+  type CorrectionContext,
+  type CorrectionExplanation,
+} from '@/core/text/correction-describer';
 import { MAX_ISSUE_DESCRIPTION_CHARS, MAX_ISSUE_SUGGESTION_CHARS } from '@/shared/constants';
 
 export interface TextDiffHunk {
@@ -419,50 +424,372 @@ function mergeAnchoredHunkGroups(groups: readonly AnchoredHunkGroup[]): Anchored
   return merged;
 }
 
-function buildDescribedErrorSpan(original: string, group: AnchoredHunkGroup): DescribedTextSpan {
-  const sortedHunks = [...group.hunks].sort((a, b) => a.start - b.start || a.end - b.end);
-  let patchStart = group.start;
-  let patchEnd = group.end;
-  for (const hunk of sortedHunks) {
-    if (hunk.start < patchStart) {
-      patchStart = hunk.start;
-    }
-    if (hunk.end > patchEnd) {
-      patchEnd = hunk.end;
-    }
-  }
+interface ResolvedGroupData {
+  readonly group: AnchoredHunkGroup;
+  readonly sortedHunks: readonly TextDiffHunk[];
+  readonly patchStart: number;
+  readonly patchEnd: number;
+  readonly firstHunkStart: number;
+  readonly lastHunkEnd: number;
+  readonly originalExcerpt: string;
+  readonly replacement: string;
+  readonly context: CorrectionContext;
+}
 
-  let cursor = patchStart;
-  let replacement = '';
-  for (const hunk of sortedHunks) {
-    if (hunk.start < cursor) {
+interface ExplanationMatchCandidate {
+  readonly explanationIndex: number;
+  readonly score: number;
+  readonly extraHunks: number;
+  readonly windowLength: number;
+}
+
+const EXPLANATION_SEARCH_RADIUS_CHARS = 60;
+const MAX_SHARED_EXPLANATION_WINDOW_CHARS = 48;
+
+function applyHunksSlice(
+  original: string,
+  hunks: readonly TextDiffHunk[],
+  winStart: number,
+  winEnd: number
+): string {
+  let cursor = winStart;
+  let result = '';
+  for (const hunk of hunks) {
+    if (hunk.start < cursor || hunk.end > winEnd) {
       continue;
     }
-    replacement += original.slice(cursor, hunk.start);
-    replacement += hunk.replacement;
+    result += original.slice(cursor, hunk.start);
+    result += hunk.replacement;
     cursor = hunk.end;
   }
-  replacement += original.slice(cursor, patchEnd);
+  result += original.slice(cursor, winEnd);
+  return result;
+}
 
+function computeDeltaBeforeGroup(
+  allHunks: readonly TextDiffHunk[],
+  groupHunks: readonly TextDiffHunk[]
+): number {
+  const firstGroupHunk = groupHunks[0];
+  if (!firstGroupHunk) {
+    return 0;
+  }
+  const minIndex = allHunks.indexOf(firstGroupHunk);
+  if (minIndex <= 0) {
+    return 0;
+  }
+  let delta = 0;
+  for (let i = 0; i < minIndex; i += 1) {
+    const h = allHunks[i];
+    if (h) {
+      delta += h.replacement.length - (h.end - h.start);
+    }
+  }
+  return delta;
+}
+
+function buildGroupContext(
+  original: string,
+  corrected: string,
+  patchStart: number,
+  patchEnd: number,
+  replacement: string,
+  deltaBefore: number
+): CorrectionContext {
+  const corrStart = patchStart + deltaBefore;
+  const corrEnd = corrStart + replacement.length;
+  const hasAlignedCorrected =
+    corrStart >= 0 &&
+    corrEnd <= corrected.length &&
+    corrected.slice(corrStart, corrEnd) === replacement;
+
+  return {
+    beforeOriginal: original.slice(0, patchStart),
+    afterOriginal: original.slice(patchEnd),
+    ...(hasAlignedCorrected
+      ? {
+          beforeCorrected: corrected.slice(0, corrStart),
+          afterCorrected: corrected.slice(corrEnd),
+        }
+      : {}),
+  };
+}
+
+function resolveGroupData(
+  original: string,
+  corrected: string,
+  allHunks: readonly TextDiffHunk[],
+  group: AnchoredHunkGroup
+): ResolvedGroupData {
+  const sortedHunks = [...group.hunks].sort((a, b) => a.start - b.start || a.end - b.end);
+  const firstHunk = sortedHunks[0];
+  const lastHunk = sortedHunks[sortedHunks.length - 1];
+  const firstHunkStart = firstHunk?.start ?? group.start;
+  const lastHunkEnd = lastHunk?.end ?? group.end;
+  const patchStart = Math.min(group.start, firstHunkStart);
+  const patchEnd = Math.max(group.end, lastHunkEnd);
   const originalExcerpt = original.slice(patchStart, patchEnd);
-  const description = truncateExcerpt(
-    describeTextCorrection(originalExcerpt, replacement),
-    MAX_ISSUE_DESCRIPTION_CHARS
+  const replacement = applyHunksSlice(original, sortedHunks, patchStart, patchEnd);
+  const deltaBefore = computeDeltaBeforeGroup(allHunks, sortedHunks);
+  const context = buildGroupContext(
+    original,
+    corrected,
+    patchStart,
+    patchEnd,
+    replacement,
+    deltaBefore
   );
-  if (replacement === originalExcerpt) {
-    return { start: group.start, end: group.end, description };
+
+  return {
+    group,
+    sortedHunks,
+    patchStart,
+    patchEnd,
+    firstHunkStart,
+    lastHunkEnd,
+    originalExcerpt,
+    replacement,
+    context,
+  };
+}
+
+function coversOrAdjoinsGroup(
+  original: string,
+  occStart: number,
+  occEnd: number,
+  data: ResolvedGroupData
+): boolean {
+  if (occStart <= data.firstHunkStart && data.lastHunkEnd <= occEnd) {
+    return true;
+  }
+  if (data.firstHunkStart !== data.lastHunkEnd) {
+    return false;
+  }
+  if (data.lastHunkEnd <= occStart) {
+    return original.slice(data.lastHunkEnd, occStart).trim().length === 0;
+  }
+  if (occEnd <= data.firstHunkStart) {
+    return original.slice(occEnd, data.firstHunkStart).trim().length === 0;
+  }
+  return false;
+}
+
+function collectWindowHunks(
+  allHunks: readonly TextDiffHunk[],
+  groupHunkSet: ReadonlySet<TextDiffHunk>,
+  occStart: number,
+  occEnd: number
+): { readonly hunks: TextDiffHunk[]; readonly extraCount: number } {
+  const hunks: TextDiffHunk[] = [];
+  let extraCount = 0;
+  for (const h of allHunks) {
+    if (groupHunkSet.has(h)) {
+      hunks.push(h);
+      continue;
+    }
+    const isInside =
+      h.start === h.end
+        ? h.start > occStart && h.start < occEnd
+        : h.start >= occStart && h.end <= occEnd;
+    if (isInside) {
+      hunks.push(h);
+      extraCount += 1;
+    }
+  }
+  return { hunks, extraCount };
+}
+
+function evaluateExplanationAtOccurrence(
+  original: string,
+  allHunks: readonly TextDiffHunk[],
+  groupHunkSet: ReadonlySet<TextDiffHunk>,
+  data: ResolvedGroupData,
+  exp: CorrectionExplanation,
+  occStart: number,
+  occEnd: number
+): { readonly score: number; readonly extraHunks: number; readonly windowLength: number } | null {
+  if (!coversOrAdjoinsGroup(original, occStart, occEnd, data)) {
+    return null;
+  }
+  const winStart = Math.min(occStart, data.firstHunkStart);
+  const winEnd = Math.max(occEnd, data.lastHunkEnd);
+  const { hunks, extraCount } = collectWindowHunks(allHunks, groupHunkSet, occStart, occEnd);
+  const patched = applyHunksSlice(original, hunks, winStart, winEnd);
+  if (patched.trim() !== exp.corrected.trim()) {
+    return null;
+  }
+  const score = Math.abs(winStart - data.patchStart) + Math.abs(winEnd - data.patchEnd);
+  return { score, extraHunks: extraCount, windowLength: winEnd - winStart };
+}
+
+function findBestOccurrenceForExplanation(
+  original: string,
+  allHunks: readonly TextDiffHunk[],
+  groupHunkSet: ReadonlySet<TextDiffHunk>,
+  data: ResolvedGroupData,
+  exp: CorrectionExplanation,
+  explanationIndex: number
+): ExplanationMatchCandidate | null {
+  const needle = exp.original;
+  if (needle.trim().length === 0) {
+    return null;
+  }
+  const searchStart = Math.max(0, data.patchStart - EXPLANATION_SEARCH_RADIUS_CHARS);
+  const searchLimit = Math.min(original.length, data.patchEnd + EXPLANATION_SEARCH_RADIUS_CHARS);
+  let cursor = original.indexOf(needle, searchStart);
+  let best: ExplanationMatchCandidate | null = null;
+
+  while (cursor !== -1 && cursor <= searchLimit) {
+    const evaluated = evaluateExplanationAtOccurrence(
+      original,
+      allHunks,
+      groupHunkSet,
+      data,
+      exp,
+      cursor,
+      cursor + needle.length
+    );
+    if (
+      evaluated &&
+      (!best ||
+        evaluated.extraHunks < best.extraHunks ||
+        (evaluated.extraHunks === best.extraHunks && evaluated.score < best.score))
+    ) {
+      best = { explanationIndex, ...evaluated };
+    }
+    cursor = original.indexOf(needle, cursor + 1);
+  }
+  return best;
+}
+
+function findBestCandidateForGroup(
+  original: string,
+  allHunks: readonly TextDiffHunk[],
+  data: ResolvedGroupData,
+  explanations: readonly CorrectionExplanation[],
+  usedExplanations: ReadonlySet<number>,
+  allowShared: boolean
+): ExplanationMatchCandidate | null {
+  const groupHunkSet = new Set(data.sortedHunks);
+  let best: ExplanationMatchCandidate | null = null;
+
+  for (let i = 0; i < explanations.length; i += 1) {
+    if (usedExplanations.has(i)) {
+      continue;
+    }
+    const exp = explanations[i];
+    if (!exp) {
+      continue;
+    }
+    const candidate = findBestOccurrenceForExplanation(
+      original,
+      allHunks,
+      groupHunkSet,
+      data,
+      exp,
+      i
+    );
+    if (!candidate) {
+      continue;
+    }
+    const isEligible = allowShared
+      ? candidate.extraHunks === 1 && candidate.windowLength <= MAX_SHARED_EXPLANATION_WINDOW_CHARS
+      : candidate.extraHunks === 0;
+    if (isEligible && (!best || candidate.score < best.score)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function runExplanationMatchPass(
+  original: string,
+  allHunks: readonly TextDiffHunk[],
+  resolvedGroups: readonly ResolvedGroupData[],
+  explanations: readonly CorrectionExplanation[],
+  matchedRules: Map<number, string>,
+  usedExplanations: Set<number>,
+  allowShared: boolean
+): void {
+  for (let gIdx = 0; gIdx < resolvedGroups.length; gIdx += 1) {
+    const data = resolvedGroups[gIdx];
+    if (!data || matchedRules.has(gIdx)) {
+      continue;
+    }
+    const best = findBestCandidateForGroup(
+      original,
+      allHunks,
+      data,
+      explanations,
+      usedExplanations,
+      allowShared
+    );
+    const rule = best ? explanations[best.explanationIndex]?.rule : undefined;
+    if (best && rule) {
+      matchedRules.set(gIdx, rule);
+      if (!allowShared) {
+        usedExplanations.add(best.explanationIndex);
+      }
+    }
+  }
+}
+
+function matchExplanationsToGroups(
+  original: string,
+  allHunks: readonly TextDiffHunk[],
+  resolvedGroups: readonly ResolvedGroupData[],
+  explanations: readonly CorrectionExplanation[]
+): ReadonlyMap<number, string> {
+  const matchedRules = new Map<number, string>();
+  if (explanations.length === 0 || resolvedGroups.length === 0) {
+    return matchedRules;
+  }
+
+  const usedExact = new Set<number>();
+  runExplanationMatchPass(
+    original,
+    allHunks,
+    resolvedGroups,
+    explanations,
+    matchedRules,
+    usedExact,
+    false
+  );
+  runExplanationMatchPass(
+    original,
+    allHunks,
+    resolvedGroups,
+    explanations,
+    matchedRules,
+    usedExact,
+    true
+  );
+  return matchedRules;
+}
+
+function buildDescribedErrorSpan(
+  data: ResolvedGroupData,
+  matchedRule: string | undefined
+): DescribedTextSpan {
+  const rawDescription =
+    matchedRule ?? describeTextCorrection(data.originalExcerpt, data.replacement, data.context);
+  const description = truncateExcerpt(rawDescription, MAX_ISSUE_DESCRIPTION_CHARS);
+
+  if (data.replacement === data.originalExcerpt) {
+    return { start: data.group.start, end: data.group.end, description };
   }
   return {
-    start: group.start,
-    end: group.end,
+    start: data.group.start,
+    end: data.group.end,
     description,
-    suggestion: truncateExcerpt(replacement, MAX_ISSUE_SUGGESTION_CHARS),
+    suggestion: truncateExcerpt(data.replacement, MAX_ISSUE_SUGGESTION_CHARS),
   };
 }
 
 export function computeErrorSpansFromDiff(
   original: string,
-  corrected: string
+  corrected: string,
+  explanations?: readonly CorrectionExplanation[]
 ): DescribedTextSpan[] {
   const hunks = computeTextDiffHunks(original, corrected);
   const groups: AnchoredHunkGroup[] = [];
@@ -474,7 +801,18 @@ export function computeErrorSpansFromDiff(
     }
   }
 
-  return mergeAnchoredHunkGroups(groups).map((group) => buildDescribedErrorSpan(original, group));
+  const mergedGroups = mergeAnchoredHunkGroups(groups);
+  const resolvedGroups = mergedGroups.map((group) =>
+    resolveGroupData(original, corrected, hunks, group)
+  );
+  const matchedRules = matchExplanationsToGroups(
+    original,
+    hunks,
+    resolvedGroups,
+    explanations ?? []
+  );
+
+  return resolvedGroups.map((data, idx) => buildDescribedErrorSpan(data, matchedRules.get(idx)));
 }
 
 function trimHighlightBounds(text: string, start: number, end: number): TextSpan | null {

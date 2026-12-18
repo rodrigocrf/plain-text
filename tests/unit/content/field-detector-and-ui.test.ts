@@ -969,4 +969,283 @@ describe('field-detector e UI em Shadow DOM', () => {
 
     cleanup();
   });
+
+  it('restaura resultado já validado pela IA ao sair e voltar para o mesmo campo sem piscar falso positivo offline', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Ajuste no componente termofusor concluído.';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const offlineSpy = vi.fn(() =>
+      Promise.resolve([
+        {
+          start: 21,
+          end: 31,
+          description: 'Possível erro de ortografia ou acentuação',
+        },
+      ])
+    );
+    const aiPreviewSpy = vi.fn(() => Promise.resolve({ source: 'ai' as const, issues: [] }));
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 15,
+      aiPreviewDebounceMs: 15,
+      spellcheckFetcher: offlineSpy,
+      aiPreviewFetcher: aiPreviewSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const underlineLayer = requireHtmlElement(shadow, '[data-plain-text-underlines="true"]');
+
+    // 1º foco: offline acusa falso positivo, mas IA valida e zera erros
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(badge.hidden).toBe(true);
+    expect(underlineLayer.getAttribute('data-issue-count')).toBe('0');
+    const offlineCallsAfterFirstFocus = offlineSpy.mock.calls.length;
+
+    // Sai do campo (clica fora) e retorna para o mesmo campo sem alterar texto
+    textarea.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Restaura instantaneamente do WeakMap da IA: zero novo offline flash e zero nova chamada de IA
+    expect(offlineSpy).toHaveBeenCalledTimes(offlineCallsAfterFirstFocus);
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+    expect(badge.hidden).toBe(true);
+    expect(underlineLayer.getAttribute('data-issue-count')).toBe('0');
+
+    cleanup();
+  });
+
+  it('exibe o ícone no WhatsApp Web (Lexical) já focado na carga, com nome contendo rg/pin e recupera foco após troca de janela ou blur externo', () => {
+    const lexical = document.createElement('div');
+    lexical.id = ':rg0:';
+    lexical.setAttribute('contenteditable', 'true');
+    lexical.setAttribute('role', 'textbox');
+    lexical.setAttribute('data-lexical-editor', 'true');
+    lexical.setAttribute('data-target', 'compose-box');
+    lexical.setAttribute('aria-label', 'Digite para Sérgio (Campinas)');
+    lexical.setAttribute('spellcheck', 'true');
+    mockVisibleRect(lexical);
+    document.body.appendChild(lexical);
+
+    // Simula campo já focado antes de o content script inicializar em document_idle
+    lexical.focus();
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+    });
+
+    const shadow = getOpenShadowRoot();
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    expect(trigger.hidden).toBe(false);
+
+    // Blur de outro elemento não relacionado (ex.: item da lista de chats) não oculta o ícone
+    const chatListItem = document.createElement('button');
+    document.body.appendChild(chatListItem);
+    chatListItem.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    expect(trigger.hidden).toBe(false);
+
+    // Remoção acidental do host pelo SPA é recuperada automaticamente ao atualizar posição
+    const host = document.querySelector(SHADOW_HOST_TAG);
+    host?.remove();
+    expect(document.querySelector(SHADOW_HOST_TAG)).toBeNull();
+    lexical.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(document.querySelector(SHADOW_HOST_TAG)).not.toBeNull();
+    expect(trigger.hidden).toBe(false);
+
+    // Troca de janela (focusout no campo ativo) oculta, e retorno via window.focus reexibe
+    lexical.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    expect(trigger.hidden).toBe(true);
+    window.dispatchEvent(new Event('focus'));
+    expect(trigger.hidden).toBe(false);
+
+    // Também recupera imediatamente ao digitar (evento input) se activeField tiver sido perdido
+    lexical.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    expect(trigger.hidden).toBe(true);
+    lexical.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(trigger.hidden).toBe(false);
+
+    cleanup();
+  });
+
+  it('detecta campo editável dentro de Shadow DOM aberto da página hospedeira', () => {
+    const wrapper = document.createElement('div');
+    const openShadow = wrapper.attachShadow({ mode: 'open' });
+    const innerTextarea = document.createElement('textarea');
+    innerTextarea.value = 'Nos vai testar';
+    mockVisibleRect(innerTextarea);
+    openShadow.appendChild(innerTextarea);
+    document.body.appendChild(wrapper);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+    });
+
+    const shadow = getOpenShadowRoot();
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    innerTextarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+    expect(trigger.hidden).toBe(false);
+
+    cleanup();
+  });
+
+  it('exibe selo visual de texto sem erros no ícone após a correção, mantém ao refocar e oculta ao desfazer ou editar', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai amanha';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialColorVisionProfile: 'protanopia',
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 15,
+      aiPreviewDebounceMs: 15,
+      spellcheckFetcher: (text) =>
+        Promise.resolve(text.includes('amanha') ? [{ start: 8, end: 14 }] : []),
+      aiPreviewFetcher: (text) =>
+        Promise.resolve({
+          source: 'ai' as const,
+          issues: text.includes('amanha')
+            ? [
+                { start: 0, end: 3 },
+                { start: 4, end: 7 },
+                { start: 8, end: 14 },
+              ]
+            : [],
+        }),
+      revisionFetcher: () =>
+        Promise.resolve({
+          ok: true as const,
+          value: {
+            correctedText: 'Nós vamos amanhã.',
+            correctionCount: 3,
+            providerId: 'gemini' as const,
+          },
+        }),
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const errorBadge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const cleanBadge = requireHtmlElement(shadow, '[data-plain-text-clean-badge="true"]');
+    const issueCard = requireHtmlElement(shadow, '[data-plain-text-issue-card="true"]');
+
+    // Antes da correção: selo de contagem de erros visível e selo limpo oculto
+    await vi.waitFor(() => {
+      expect(errorBadge.textContent).toBe('3');
+    });
+    expect(errorBadge.hidden).toBe(false);
+    expect(cleanBadge.hidden).toBe(true);
+    expect(trigger.getAttribute('data-clean')).toBeNull();
+
+    // Duplo clique aplica a correção -> ícone exibe identificação visual de texto sem erros com tema acessível
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(trigger.getAttribute('data-state')).toBe('success');
+    });
+    expect(trigger.getAttribute('data-clean')).toBe('true');
+    expect(errorBadge.hidden).toBe(true);
+    expect(cleanBadge.hidden).toBe(false);
+    expect(cleanBadge.getAttribute('data-color-profile')).toBe('protanopia');
+    expect(cleanBadge.getAttribute('data-clean-color')).toBe('#b45309');
+    expect(trigger.getAttribute('aria-label')).toContain('sem erros');
+    expect(trigger.title).toContain('sem erros');
+
+    // 1 clique no ícone limpo abre o resumo confirmando "Texto sem erros"
+    trigger.click();
+    expect(issueCard.hidden).toBe(false);
+    expect(issueCard.textContent).toContain('Texto sem erros');
+    expect(issueCard.textContent).toContain('Nenhum erro encontrado neste texto.');
+    trigger.click();
+
+    // Sair e voltar para o mesmo campo corrigido preserva a indicação de texto sem erros
+    textarea.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(trigger.getAttribute('data-clean')).toBe('true');
+    expect(cleanBadge.hidden).toBe(false);
+
+    // Editar o texto limpa o indicador imediatamente até nova verificação
+    textarea.value = 'Nós vamos amanhã cedo';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(trigger.getAttribute('data-clean')).toBeNull();
+    expect(cleanBadge.hidden).toBe(true);
+
+    // Reaplica e testa Desfazer -> remove selo limpo e volta para os erros
+    textarea.value = 'Nos vai amanha';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(cleanBadge.hidden).toBe(false);
+    });
+    const undoBtn = requireHtmlElement(shadow, '[data-action="undo"]');
+    undoBtn.click();
+    expect(trigger.getAttribute('data-clean')).toBeNull();
+    expect(cleanBadge.hidden).toBe(true);
+
+    cleanup();
+  });
+
+  it('não exibe selo de texto sem erros após correção parcial quando ainda restam erros no restante do texto', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai. Eles gosta.';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 15,
+      spellcheckFetcher: () => Promise.resolve([{ start: 14, end: 19 }]),
+      aiPreviewFetcher: () =>
+        Promise.resolve({ source: 'ai' as const, issues: [{ start: 14, end: 19 }] }),
+      onRevisionRequested: () =>
+        Promise.resolve({
+          ok: true as const,
+          correctionCount: 1,
+          canUndo: true,
+          wasPartialSelection: true,
+          appliedFullText: 'Nós vamos. Eles gosta.',
+        }),
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const errorBadge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const cleanBadge = requireHtmlElement(shadow, '[data-plain-text-clean-badge="true"]');
+
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(errorBadge.hidden).toBe(false);
+    });
+    expect(errorBadge.textContent).toBe('1');
+    expect(cleanBadge.hidden).toBe(true);
+    expect(trigger.getAttribute('data-clean')).toBeNull();
+
+    cleanup();
+  });
 });

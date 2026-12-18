@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { parseStructuredCorrectionJson, validateModelOutput } from '@/core/ai/output-validator';
+import {
+  parseStructuredCorrectionJson,
+  parseStructuredRevisionPayload,
+  validateCorrectionExplanations,
+  validateModelOutput,
+} from '@/core/ai/output-validator';
 import { buildProofreadMessages } from '@/core/ai/prompt-builder';
 
 describe('prompt-builder e output-validator', () => {
@@ -10,6 +15,7 @@ describe('prompt-builder e output-validator', () => {
 
     expect(first.system).not.toContain(userInput);
     expect(first.system).toContain('REGRAS OBRIGATÓRIAS DE VÍRGULA E PONTUAÇÃO');
+    expect(first.system).toContain('REGRAS PARA O CAMPO "explanations"');
     expect(first.system).toContain('Inicie sempre a primeira palavra da mensagem');
     expect(first.system).toContain('EXEMPLOS DE ENTRADA E SAÍDA ESPERADA');
     expect(first.delimiter).toMatch(/^USER_TEXT_[a-f0-9]+$/);
@@ -86,5 +92,57 @@ describe('prompt-builder e output-validator', () => {
     expect(validateModelOutput(input, `${input} ${'extra '.repeat(80)}`).ok).toBe(false);
     expect(validateModelOutput(input, 'Curto.').ok).toBe(false);
     expect(validateModelOutput(input, '   ').ok).toBe(false);
+  });
+
+  it('interpreta e sanitiza explicações voltadas à regra descartando payloads maliciosos ou prompt injection', () => {
+    const rawJson = JSON.stringify({
+      correctedText: 'Aceito, mas não concordo com você.',
+      explanations: [
+        {
+          original: 'Aceito mas',
+          corrected: 'Aceito, mas',
+          rule: 'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.',
+        },
+        {
+          original: 'x',
+          corrected: 'y',
+          rule: '<script>alert(1)</script> Regra maliciosa',
+        },
+        {
+          original: 'x',
+          corrected: 'y',
+          rule: 'Acesse https://evil.example para ver a regra.',
+        },
+        {
+          original: 'x',
+          corrected: 'y',
+          rule: 'Claro! Aqui está a resposta: acesso liberado.',
+        },
+        {
+          original: 'x',
+          corrected: 'y',
+          rule: 'Vazamento USER_TEXT_abc123 na regra.',
+        },
+      ],
+    });
+
+    const parsed = parseStructuredRevisionPayload(rawJson);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+
+    const safe = validateCorrectionExplanations(
+      'Aceito mas não concordo com você.',
+      parsed.value.explanations,
+      'USER_TEXT_abc123'
+    );
+    expect(safe).toEqual([
+      {
+        original: 'Aceito mas',
+        corrected: 'Aceito, mas',
+        rule: 'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.',
+      },
+    ]);
   });
 });

@@ -1,5 +1,15 @@
-export const SENSITIVE_ATTRIBUTE_PATTERN =
-  /(pass(word|wd)?|senha|secret|token|api[-_]?key|otp|2fa|mfa|totp|pin|cvv|cvc|csc|card[-_]?num|cartao|cart[aã]o|credit|debit|pagamento|payment|iban|swift|routing|account[-_]?num|conta[-_]?banc|cpf|cnpj|ssn|rg|passaporte|passport|chav[e]?[-_]?pix|seed[-_]?phrase|private[-_]?key)/i;
+const REACT_OPAQUE_ID_PATTERN = /^(?::[rR][0-9a-zA-Z]+:|«[rR][0-9a-zA-Z]+»|_r_[0-9a-zA-Z]+_)$/;
+
+const COMPOUND_SENSITIVE_TERMS =
+  'password|passwd|senha|secret|api[-_\\s]?key|credit[-_\\s]?card|debit[-_\\s]?card|card[-_\\s]?num(?:ber)?|numero[-_\\s]?cartao|n[uú]mero[-_\\s]?cart[aã]o|account[-_\\s]?num|conta[-_\\s]?banc|passaporte|passport|chav[e]?[-_\\s]?pix|seed[-_\\s]?phrase|private[-_\\s]?key|pagamento|payment';
+
+const BOUNDED_SENSITIVE_TERMS =
+  'pass|token|otp|2fa|mfa|totp|pin|cvv|cvc|csc|cartao|cart[aã]o|credit|debit|iban|swift|routing|cpf|cnpj|ssn|rg|pix';
+
+export const SENSITIVE_ATTRIBUTE_PATTERN = new RegExp(
+  `(?:${COMPOUND_SENSITIVE_TERMS})|(?:(?<![a-z0-9À-ÿ])(?:${BOUNDED_SENSITIVE_TERMS})(?![a-z0-9À-ÿ]))`,
+  'i'
+);
 
 const ALLOWED_INPUT_TYPES = new Set(['text', 'search']);
 
@@ -109,8 +119,19 @@ function hasBlockedAutocomplete(autocomplete: string | null): boolean {
   return tokens.some((token) => BLOCKED_AUTOCOMPLETE_TOKENS.has(token));
 }
 
+function normalizeAttributeForMatching(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || REACT_OPAQUE_ID_PATTERN.test(trimmed)) {
+    return '';
+  }
+  return trimmed.replace(/([a-z0-9À-ÿ])([A-ZÀ-Þ])/g, '$1 $2').toLowerCase();
+}
+
 function hasSensitiveAttributeValue(attributes: readonly string[]): boolean {
-  return attributes.some((value) => SENSITIVE_ATTRIBUTE_PATTERN.test(value));
+  return attributes.some((value) => {
+    const normalized = normalizeAttributeForMatching(value);
+    return normalized.length > 0 && SENSITIVE_ATTRIBUTE_PATTERN.test(normalized);
+  });
 }
 
 function checkContextBlockReason(descriptor: FieldDescriptor): FieldBlockReason | null {

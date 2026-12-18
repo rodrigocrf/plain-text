@@ -1,11 +1,14 @@
 export const SHADOW_STYLES = `
 :host {
-  all: initial;
-  position: fixed;
-  inset: 0;
-  z-index: 2147483647;
-  pointer-events: none;
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  all: initial !important;
+  display: block !important;
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 2147483647 !important;
+  pointer-events: none !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif !important;
 }
 
 .pt-root {
@@ -70,9 +73,24 @@ export const SHADOW_STYLES = `
 }
 
 .pt-trigger[data-state='success'] {
-  color: #15803d;
-  background: #f0fdf4;
-  border-color: rgba(21, 128, 61, 0.45);
+  color: var(--pt-clean-icon-color, #15803d);
+  background: var(--pt-clean-surface-bg, #ecfdf5);
+  border-color: var(--pt-clean-border, #16a34a);
+}
+
+.pt-trigger[data-clean='true'] {
+  color: var(--pt-clean-icon-color, #15803d);
+  background: var(--pt-clean-surface-bg, #ecfdf5);
+  border: 1.5px solid var(--pt-clean-border, #16a34a);
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.14),
+    0 0 0 2px var(--pt-clean-ring, rgba(22, 163, 74, 0.22));
+}
+
+.pt-trigger[data-clean='true']:hover {
+  background: var(--pt-clean-surface-bg, #ecfdf5);
+  border-color: var(--pt-clean-border, #16a34a);
+  transform: scale(1.06);
 }
 
 .pt-trigger[data-state='error'] {
@@ -112,6 +130,46 @@ export const SHADOW_STYLES = `
 
 .pt-trigger-badge[hidden] {
   display: none;
+}
+
+.pt-trigger-clean-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1.5px solid #ffffff;
+  background: var(--pt-clean-badge-bg, #15803d);
+  color: var(--pt-clean-badge-text, #ffffff);
+  box-sizing: border-box;
+  pointer-events: none;
+  animation: pt-clean-pop 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pt-trigger-clean-badge[hidden] {
+  display: none;
+}
+
+.pt-clean-badge-icon {
+  width: 9px;
+  height: 9px;
+  display: block;
+}
+
+@keyframes pt-clean-pop {
+  from {
+    transform: scale(0.5);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
 }
 
 .pt-highlight-layer,
@@ -252,8 +310,8 @@ export const SHADOW_STYLES = `
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-width: 200px;
-  max-width: 330px;
+  min-width: 210px;
+  max-width: 340px;
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid #cbd5e1;

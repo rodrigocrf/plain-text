@@ -10,7 +10,8 @@ const URL_OR_EMAIL_PATTERN =
   /https?:\/\/\S+|www\.\S+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\b[\p{L}\p{N}]+\.(?:com|org|net|gov|edu|io|dev|br|app|ai)\b/giu;
 
 const WORD_COUNT_PATTERN = /[\p{L}]+/gu;
-const SENTENCE_CASE_DESCRIPTION = 'Iniciar frase com letra maiúscula';
+const SENTENCE_CASE_DESCRIPTION =
+  'A primeira palavra da frase ou após pontuação final deve iniciar com letra maiúscula.';
 
 const ACCENT_SUGGESTIONS: Readonly<Record<string, string>> = {
   amanha: 'amanhã',
@@ -47,6 +48,42 @@ const ACCENT_SUGGESTIONS: Readonly<Record<string, string>> = {
   conteudo: 'conteúdo',
 };
 
+const PAROXYTONE_DIPHTHONG_WORDS = new Set([
+  'inicio',
+  'copia',
+  'media',
+  'horario',
+  'relatorio',
+  'usuario',
+]);
+
+const EXPLANATORY_INTRO_EXPRESSIONS = new Set([
+  'ou seja',
+  'isto é',
+  'isto e',
+  'por exemplo',
+  'aliás',
+  'alias',
+]);
+
+const ADVERSATIVE_INTRO_EXPRESSIONS = new Set([
+  'no entanto',
+  'entretanto',
+  'contudo',
+  'todavia',
+  'por outro lado',
+]);
+
+const CONCLUSIVE_INTRO_EXPRESSIONS = new Set([
+  'portanto',
+  'dessa forma',
+  'desse modo',
+  'sendo assim',
+  'assim sendo',
+  'nesse caso',
+  'neste caso',
+]);
+
 function applyMatchingCase(source: string, targetLower: string): string {
   if (source.length === 0) {
     return targetLower;
@@ -66,37 +103,70 @@ function suggestAccentedWord(matched: string): string | undefined {
   return target ? applyMatchingCase(matched, target) : undefined;
 }
 
+function describeMissingAccentRule(matched: string): string {
+  const lower = matched.toLowerCase();
+  if (lower === 'amanha') {
+    return 'Usa-se o til em "amanhã" para marcar a nasalização da vogal final.';
+  }
+  if (lower === 'conteudo') {
+    return 'A vogal "u" tônica em hiato, sozinha na sílaba, leva acento agudo ("conteúdo").';
+  }
+  if (PAROXYTONE_DIPHTHONG_WORDS.has(lower)) {
+    return 'Paroxítonas terminadas em ditongo crescente levam acento gráfico.';
+  }
+  return 'Todas as palavras proparoxítonas levam acento gráfico na antepenúltima sílaba.';
+}
+
+function describeIntroductoryCommaRule(matched: string): string {
+  const normalized = matched.toLowerCase().replace(/\s+/g, ' ');
+  if (normalized === 'por favor') {
+    return 'Deve haver vírgula após "por favor" por ser uma expressão de cortesia isolada na frase.';
+  }
+  if (EXPLANATORY_INTRO_EXPRESSIONS.has(normalized)) {
+    return 'Deve haver vírgula após expressões explicativas ou retificativas no início da frase.';
+  }
+  if (ADVERSATIVE_INTRO_EXPRESSIONS.has(normalized)) {
+    return 'Deve haver vírgula após conectivos adversativos no início da frase para separar a ideia de oposição.';
+  }
+  if (CONCLUSIVE_INTRO_EXPRESSIONS.has(normalized)) {
+    return 'Deve haver vírgula após conectivos conclusivos no início da frase.';
+  }
+  return 'Deve haver vírgula após adjunto adverbial ou expressão introdutória deslocada no início da frase.';
+}
+
 interface CaptureRule {
   readonly pattern: RegExp;
   readonly captureGroup?: number;
-  readonly description: string;
+  readonly description: string | ((matchedText: string, match: RegExpExecArray) => string);
   readonly suggest?: (matchedText: string, match: RegExpExecArray) => string | undefined;
 }
 
 const TYPOGRAPHY_RULES: readonly CaptureRule[] = [
   {
     pattern: /(?<=\S)[ \t]{2,}(?=\S)/g,
-    description: 'Remover espaço extra',
+    description: 'Entre palavras deve haver apenas um espaço simples.',
     suggest: () => ' ',
   },
   {
     pattern: /[ \t]+[,.;:?!]/g,
-    description: 'Remover espaço antes da pontuação',
+    description: 'Sinais de pontuação devem ficar colados à palavra anterior, sem espaço antes.',
     suggest: (matched) => matched.trim(),
   },
   {
     pattern: /[,;:?!](?=[\p{L}])/gu,
-    description: 'Adicionar espaço após a pontuação',
+    description: 'Após sinais de pontuação, deve haver um espaço antes da próxima palavra.',
     suggest: (matched) => `${matched} `,
   },
   {
     pattern: /(?:,{2,}|;{2,}|:{2,}|(?<!\.)\.\.(?!\.))/g,
-    description: 'Corrigir pontuação repetida',
+    description:
+      'Sinais de pontuação não devem ser repetidos em sequência (para pausa, use reticências "...").',
     suggest: (matched) => matched[0],
   },
   {
     pattern: /\b([\p{L}]+)[ \t]+\1\b/giu,
-    description: 'Remover palavra repetida',
+    description:
+      'Palavra repetida em sequência sem função enfática; mantenha apenas uma ocorrência.',
     suggest: (_matched, match) => match[1],
   },
 ];
@@ -105,32 +175,56 @@ const AGREEMENT_RULES: readonly CaptureRule[] = [
   {
     pattern:
       /\b(?:n[oó]s)[ \t]+(?:vai|foi|est[aá]|ta|t[aá]|era|fez|faz|gosta|quer|precisa|pode|tem|tava|estava|chega|chegou|disse|falou|viu|veio|sabe|usa|trabalha|mora|fica|ficou|consegue)\b/giu,
-    description: 'Corrigir concordância verbal com "nós"',
+    description: 'O verbo deve concordar com o sujeito "nós" na 1ª pessoa do plural.',
   },
   {
     pattern:
       /\b(?:a[ \t]+gente)[ \t]+(?:vamos|fomos|estamos|somos|fizemos|fazemos|gostamos|queremos|precisamos|podemos|temos|est[aá]vamos|chegamos|falamos|vimos|viemos|sabemos)\b/giu,
-    description: 'Corrigir concordância verbal com "a gente"',
+    description: 'A locução "a gente" exige o verbo conjugado na 3ª pessoa do singular.',
   },
   {
     pattern:
       /\b(?:eles|elas|voc[eê]s)[ \t]+(?:vai|foi|est[aá]|ta|t[aá]|era|fez|faz|gosta|quer|precisa|pode|chega|chegou|disse|falou|viu|veio|sabe|usa|trabalha|mora|fica|ficou|consegue)\b/giu,
-    description: 'Corrigir concordância verbal no plural',
+    description: 'O verbo deve concordar no plural com o sujeito "eles", "elas" ou "vocês".',
   },
   {
     pattern: /\b(?:para|pra)[ \t]+mim[ \t]+[\p{L}]+(?:ar|er|ir|or)\b/giu,
-    description: 'Usar "eu" em vez de "mim" antes do verbo no infinitivo',
+    description:
+      'Antes de verbo no infinitivo, usa-se o pronome reto "eu" como sujeito, e não "mim".',
+  },
+  {
+    pattern: /\bmenas\b/giu,
+    description: '"Menos" é advérbio invariável e não admite forma no feminino ("menas").',
+    suggest: (matched) => applyMatchingCase(matched, 'menos'),
+  },
+  {
+    pattern: /\b(?:seje|sejem|esteje|estejem)\b/giu,
+    description:
+      'No presente do subjuntivo, os verbos "ser" e "estar" conjugam-se como "seja(m)" e "esteja(m)".',
   },
   {
     pattern:
-      /\b(?:menas|seje|sejem|esteje|estejem|houveram|fazem[ \t]+(?:\d+|dois|duas|tr[eê]s|quatro|cinco|muitos|v[aá]rios|alguns)[ \t]+(?:anos?|meses?|dias?|semanas?|horas?)|haviam[ \t]+(?:muitos|muitas|v[aá]rios|v[aá]rias|pessoas|problemas|erros)|agente[ \t]+(?:vai|foi|pode|tem|quer|precisa|est[aá]|fez|faz))\b/giu,
-    description: 'Corrigir concordância ou grafia',
+      /\b(?:houveram|haviam[ \t]+(?:muitos|muitas|v[aá]rios|v[aá]rias|pessoas|problemas|erros))\b/giu,
+    description:
+      'O verbo "haver" no sentido de existir é impessoal e permanece sempre no singular ("houve", "havia").',
+  },
+  {
+    pattern:
+      /\bfazem[ \t]+(?:\d+|dois|duas|tr[eê]s|quatro|cinco|muitos|v[aá]rios|alguns)[ \t]+(?:anos?|meses?|dias?|semanas?|horas?)\b/giu,
+    description:
+      'O verbo "fazer" indicando tempo decorrido é impessoal e fica sempre no singular ("faz").',
+  },
+  {
+    pattern: /\bagente[ \t]+(?:vai|foi|pode|tem|quer|precisa|est[aá]|fez|faz)\b/giu,
+    description:
+      'Usa-se "a gente" (separado) como pronome equivalente a "nós"; "agente" (junto) refere-se a quem age.',
   },
   {
     pattern:
       /\b(nos)[ \t]+(?:vamos|fomos|estamos|somos|fizemos|fazemos|gostamos|queremos|precisamos|podemos|temos|t[ií]nhamos|est[aá]vamos|chegamos)\b/giu,
     captureGroup: 1,
-    description: 'Adicionar acento em "nós"',
+    description:
+      'O pronome reto "nós" é monossílabo tônico terminado em "os" e exige acento agudo.',
     suggest: (matched) => applyMatchingCase(matched, 'nós'),
   },
 ];
@@ -139,41 +233,47 @@ const MISSING_ACCENT_RULES: readonly CaptureRule[] = [
   {
     pattern: /\b(amanha|virgula|virgulas|sabado|sabados)\b/giu,
     captureGroup: 1,
-    description: 'Corrigir acentuação',
+    description: describeMissingAccentRule,
     suggest: suggestAccentedWord,
   },
   {
     pattern:
       /\b(?:o|a|os|as|um|uma|no|na|nos|nas|do|da|dos|das|ao|à|de|em|sem|com|seu|sua|meu|minha|esse|essa|este|esta|qual|qualquer|nenhuma|tirar)[ \t]+(numero|numeros|duvida|duvidas|ultimo|ultima|ultimos|ultimas|publico|publica|inicio|credito|debito|pratica|tecnica|critica|fabrica|analise|copia|media|musica|pagina|codigo|horario|relatorio|usuario|conteudo)\b/giu,
     captureGroup: 1,
-    description: 'Corrigir acentuação',
+    description: describeMissingAccentRule,
     suggest: suggestAccentedWord,
   },
 ];
 
 const COMMA_RULES: readonly CaptureRule[] = [
   {
-    pattern: /(?<=[\p{L}\p{N}])[ \t]+(mas|por[eé]m|contudo|entretanto|todavia|portanto)\b/giu,
+    pattern: /(?<=[\p{L}\p{N}])[ \t]+(mas|por[eé]m|contudo|entretanto|todavia)\b/giu,
     captureGroup: 1,
-    description: 'Adicionar vírgula antes da conjunção',
+    description: (matched) =>
+      `Deve haver vírgula antes de "${matched.toLowerCase()}" porque, neste caso, indica oposição.`,
+  },
+  {
+    pattern: /(?<=[\p{L}\p{N}])[ \t]+(portanto)\b/giu,
+    captureGroup: 1,
+    description: 'Deve haver vírgula antes de "portanto" porque introduz uma conclusão.',
   },
   {
     pattern:
       /(?:^|[.!?;:\n][ \t]*)(al[eé]m disso|por exemplo|no entanto|por sorte|por favor|ou seja|isto [eé]|ali[aá]s|portanto|entretanto|contudo|todavia|infelizmente|felizmente|atualmente|normalmente|geralmente|inicialmente|finalmente|segundo meus testes|na verdade|de fato|com certeza|em seguida|por outro lado|dessa forma|desse modo|sendo assim|assim sendo|nesse caso|neste caso)(?=[ \t]+[\p{L}])/giu,
     captureGroup: 1,
-    description: 'Adicionar vírgula após a expressão introdutória',
+    description: describeIntroductoryCommaRule,
     suggest: (matched) => `${matched},`,
   },
   {
     pattern: /(?:^|\n[ \t]*)(oi|ol[aá])(?=[ \t]+[\p{L}]{2,})/giu,
     captureGroup: 1,
-    description: 'Adicionar vírgula após a saudação',
+    description: 'Deve haver vírgula após a saudação para separá-la do vocativo ou da mensagem.',
     suggest: (matched) => `${matched},`,
   },
   {
     pattern: /(?:^|\n[ \t]*)(Bom dia|Boa tarde|Boa noite)(?=[ \t]+[\p{Lu}][\p{L}]+)/gu,
     captureGroup: 1,
-    description: 'Adicionar vírgula após a saudação',
+    description: 'Deve haver vírgula após a saudação para separá-la do vocativo ou da mensagem.',
     suggest: (matched) => `${matched},`,
   },
 ];
@@ -243,6 +343,16 @@ function resolveMatchSpan(match: RegExpExecArray, captureGroup?: number): TextSp
   return { start, end: start + captured.length };
 }
 
+function resolveRuleDescription(
+  rule: CaptureRule,
+  matchedText: string,
+  match: RegExpExecArray
+): string {
+  return typeof rule.description === 'function'
+    ? rule.description(matchedText, match)
+    : rule.description;
+}
+
 function buildRuleIssue(
   text: string,
   span: TextSpan,
@@ -254,7 +364,7 @@ function buildRuleIssue(
   return {
     start: span.start,
     end: span.end,
-    description: rule.description,
+    description: resolveRuleDescription(rule, matchedText, match),
     ...(suggestion !== undefined ? { suggestion } : {}),
   };
 }
@@ -339,7 +449,12 @@ function mergeTwoDescribedSpans(
 
   // Palavra mal grafada no início da frase: combina descrição e evita sugerir palavra ainda errada
   if (isSpellingAndSentenceCasePair(prev, next)) {
-    return { start, end, description: 'Iniciar com letra maiúscula e revisar ortografia' };
+    return {
+      start,
+      end,
+      description:
+        'A frase deve iniciar com letra maiúscula e a grafia da palavra precisa seguir a norma ortográfica.',
+    };
   }
 
   const preferred = selectPreferredSpan(prev, next);

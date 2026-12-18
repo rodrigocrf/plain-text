@@ -19,7 +19,7 @@ export const RATE_LIMIT_WINDOW_MS = 60_000;
 export const DOUBLE_CLICK_DEBOUNCE_MS = 300;
 export const SINGLE_CLICK_PREVIEW_DELAY_MS = 220;
 export const HOVER_CARD_HIDE_DELAY_MS = 140;
-export const MAX_ISSUE_DESCRIPTION_CHARS = 180;
+export const MAX_ISSUE_DESCRIPTION_CHARS = 220;
 export const MAX_ISSUE_SUGGESTION_CHARS = 120;
 export const REALTIME_SPELLCHECK_DEBOUNCE_MS = 220;
 export const REALTIME_AI_PREVIEW_DEBOUNCE_MS = 1_500;
@@ -50,6 +50,12 @@ export interface UnderlineTheme {
   readonly highlightBorder: string;
   readonly badgeBg: string;
   readonly badgeText: string;
+  readonly cleanBadgeBg: string;
+  readonly cleanBadgeText: string;
+  readonly cleanSurfaceBg: string;
+  readonly cleanBorder: string;
+  readonly cleanIconColor: string;
+  readonly cleanRing: string;
   readonly pattern: 'solid' | 'dashed';
 }
 
@@ -72,6 +78,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     highlightBorder: '#16a34a',
     badgeBg: '#dc2626',
     badgeText: '#ffffff',
+    cleanBadgeBg: '#15803d',
+    cleanBadgeText: '#ffffff',
+    cleanSurfaceBg: '#ecfdf5',
+    cleanBorder: '#16a34a',
+    cleanIconColor: '#15803d',
+    cleanRing: 'rgba(22, 163, 74, 0.22)',
     pattern: 'solid',
   },
   protanopia: {
@@ -84,6 +96,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     highlightBorder: '#d97706',
     badgeBg: '#1d4ed8',
     badgeText: '#ffffff',
+    cleanBadgeBg: '#b45309',
+    cleanBadgeText: '#ffffff',
+    cleanSurfaceBg: '#fffbeb',
+    cleanBorder: '#d97706',
+    cleanIconColor: '#b45309',
+    cleanRing: 'rgba(217, 119, 6, 0.24)',
     pattern: 'solid',
   },
   deuteranopia: {
@@ -96,6 +114,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     highlightBorder: '#ea580c',
     badgeBg: '#0369a1',
     badgeText: '#ffffff',
+    cleanBadgeBg: '#c2410c',
+    cleanBadgeText: '#ffffff',
+    cleanSurfaceBg: '#fff7ed',
+    cleanBorder: '#ea580c',
+    cleanIconColor: '#c2410c',
+    cleanRing: 'rgba(234, 88, 12, 0.24)',
     pattern: 'solid',
   },
   tritanopia: {
@@ -108,6 +132,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     highlightBorder: '#0d9488',
     badgeBg: '#be185d',
     badgeText: '#ffffff',
+    cleanBadgeBg: '#0f766e',
+    cleanBadgeText: '#ffffff',
+    cleanSurfaceBg: '#f0fdfa',
+    cleanBorder: '#0d9488',
+    cleanIconColor: '#0f766e',
+    cleanRing: 'rgba(13, 148, 136, 0.24)',
     pattern: 'solid',
   },
   achromatopsia: {
@@ -121,6 +151,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     highlightBorder: '#64748b',
     badgeBg: '#111827',
     badgeText: '#ffffff',
+    cleanBadgeBg: '#111827',
+    cleanBadgeText: '#ffffff',
+    cleanSurfaceBg: '#f1f5f9',
+    cleanBorder: '#111827',
+    cleanIconColor: '#111827',
+    cleanRing: 'rgba(17, 24, 39, 0.22)',
     pattern: 'dashed',
   },
 };

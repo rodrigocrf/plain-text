@@ -32,6 +32,7 @@ export interface IssueHoverPayload {
 export interface IssueSummaryPayload {
   readonly items: readonly IssuePreviewItem[];
   readonly isAnalyzing: boolean;
+  readonly isClean?: boolean;
   readonly emptyMessage: string;
   readonly footerHint?: string;
   readonly theme: UnderlineTheme;
@@ -109,9 +110,12 @@ function createIssueEntryNode(
   return entry;
 }
 
-function resolveSummaryTitle(itemCount: number, isAnalyzing: boolean): string {
+function resolveSummaryTitle(itemCount: number, isAnalyzing: boolean, isClean = false): string {
   if (itemCount === 0) {
-    return isAnalyzing ? 'Analisando texto...' : 'Revisão de texto';
+    if (isAnalyzing) {
+      return 'Analisando texto...';
+    }
+    return isClean ? 'Texto sem erros' : 'Revisão de texto';
   }
   if (itemCount === 1) {
     return '1 ajuste sugerido';
@@ -242,11 +246,14 @@ export class IssuePreviewCard {
     this.hoveredIssueIndex = null;
     this.element.setAttribute('data-mode', 'summary');
     this.element.removeAttribute('data-issue-index');
-    this.element.style.borderLeftColor = payload.theme.underlineColor;
+    this.element.style.borderLeftColor =
+      payload.items.length === 0 && payload.isClean
+        ? payload.theme.cleanBorder
+        : payload.theme.underlineColor;
 
     const children: HTMLElement[] = [
       createSummaryHeader(
-        resolveSummaryTitle(payload.items.length, payload.isAnalyzing),
+        resolveSummaryTitle(payload.items.length, payload.isAnalyzing, payload.isClean),
         this.callbacks.onClose,
         this.doc
       ),

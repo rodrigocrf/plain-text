@@ -71,6 +71,58 @@ describe('AIProvider implementations', () => {
     expect(toUrlString(calledUrl)).not.toContain('demo-key-for-unit-test');
     const headers = calledInit?.headers as Record<string, string>;
     expect(headers['x-goog-api-key']).toBe('demo-key-for-unit-test');
+
+    // Valida retorno estruturado com explicações voltadas à regra e filtro de segurança
+    const explainedFetch = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        createJsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      correctedText: 'Aceito, mas não concordo com você.',
+                      explanations: [
+                        {
+                          original: 'Aceito mas',
+                          corrected: 'Aceito, mas',
+                          rule: 'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.',
+                        },
+                        {
+                          original: 'Aceito',
+                          corrected: 'Aceito,',
+                          rule: '<script>alert(1)</script>',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        })
+      )
+    );
+    const explainedProvider = new GeminiProvider({
+      apiKey: 'demo-key-for-unit-test',
+      fetchImpl: explainedFetch,
+      sleepImpl: instantSleep,
+    });
+    const explainedRes = await explainedProvider.revise(
+      { text: 'Aceito mas não concordo com você.', language: 'pt-BR', requestId: 'req-exp' },
+      new AbortController().signal
+    );
+    expect(explainedRes.ok).toBe(true);
+    if (explainedRes.ok) {
+      expect(explainedRes.value.explanations).toEqual([
+        {
+          original: 'Aceito mas',
+          corrected: 'Aceito, mas',
+          rule: 'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.',
+        },
+      ]);
+    }
   });
 
   it('GeminiProvider descobre automaticamente modelo Flash ativo quando o modelo atual retorna 404', async () => {

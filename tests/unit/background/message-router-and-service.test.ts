@@ -364,7 +364,14 @@ describe('messages, message-router e revision-service', () => {
     expect(res).toEqual({
       ok: true,
       requestId: 'sc-1',
-      issues: [{ start: 6, end: 13, description: 'Possível erro de ortografia ou acentuação' }],
+      issues: [
+        {
+          start: 6,
+          end: 13,
+          description:
+            'Palavra não reconhecida na ortografia oficial do português; verifique a grafia ou acentuação.',
+        },
+      ],
     });
 
     // Conteúdo com chave/cartão sensível não deve ser processado nem gerar spans
@@ -704,7 +711,12 @@ describe('messages, message-router e revision-service', () => {
       senderHostname: 'app.exemplo.com',
     });
     expect(firstIssues).toEqual([
-      { start: 33, end: 40, description: 'Possível erro de ortografia ou acentuação' },
+      {
+        start: 33,
+        end: 40,
+        description:
+          'Palavra não reconhecida na ortografia oficial do português; verifique a grafia ou acentuação.',
+      },
     ]);
     const callsAfterFirst = isWordCorrectSpy.mock.calls.length;
 
@@ -714,7 +726,12 @@ describe('messages, message-router e revision-service', () => {
       senderHostname: 'app.exemplo.com',
     });
     expect(secondIssues).toEqual([
-      { start: 30, end: 37, description: 'Possível erro de ortografia ou acentuação' },
+      {
+        start: 30,
+        end: 37,
+        description:
+          'Palavra não reconhecida na ortografia oficial do português; verifique a grafia ou acentuação.',
+      },
     ]);
     const deltaCalls = isWordCorrectSpy.mock.calls.length - callsAfterFirst;
     expect(deltaCalls).toBeLessThan(callsAfterFirst);
@@ -824,9 +841,9 @@ describe('messages, message-router e revision-service', () => {
         'consequentemente,',
       ]);
       expect(previewRes.issues.map((s) => s.description)).toEqual([
-        'Trocar vírgula por ponto e vírgula',
-        'Adicionar vírgula',
-        'Corrigir ortografia ou concordância e adicionar vírgula',
+        'Usa-se ponto e vírgula antes de "porém" para marcar pausa maior entre orações coordenadas.',
+        'Deve haver vírgula para isolar a expressão intercalada "consequentemente" na frase.',
+        'A grafia ou flexão da palavra deve seguir a norma ortográfica e gramatical do português; deve haver vírgula para fechar o isolamento da expressão intercalada na frase.',
       ]);
       expect('correctedText' in previewRes).toBe(false);
     }
@@ -1088,5 +1105,76 @@ describe('messages, message-router e revision-service', () => {
       quotaDeps
     );
     expect(explicitRevise?.ok).toBe(true);
+  });
+
+  it('propaga explicações de regra da IA em PREVIEW_REVISION e mantém cache para o mesmo texto', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-18T12:00:00.000Z',
+        },
+      },
+    };
+    const original = 'Aceito mas não concordo com você.';
+    const aiRule =
+      'Deve haver vírgula antes de "mas" porque, neste caso, a conjunção indica oposição.';
+    const fetchSpy = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        correctedText: 'Aceito, mas não concordo com você.',
+                        explanations: [
+                          {
+                            original: 'Aceito mas',
+                            corrected: 'Aceito, mas',
+                            rule: aiRule,
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        )
+      )
+    );
+
+    const { deps } = createDeps(consentedSettings, 'demo-key', fetchSpy);
+    const previewRes = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-rule-1',
+        text: original,
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(previewRes?.ok).toBe(true);
+    if (previewRes && previewRes.ok && 'source' in previewRes) {
+      expect(previewRes.source).toBe('ai');
+      expect(previewRes.issues).toEqual([
+        {
+          start: 0,
+          end: 6,
+          description: aiRule,
+          suggestion: 'Aceito,',
+        },
+      ]);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 });

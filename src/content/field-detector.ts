@@ -22,8 +22,27 @@ export interface DetectedField {
   readonly eligibility: FieldEligibilityResult;
 }
 
+const MAX_SHADOW_ACTIVE_ELEMENT_DEPTH = 16;
+
 function isHtmlElement(target: EventTarget | null): target is HTMLElement {
-  return target instanceof HTMLElement;
+  if (target instanceof HTMLElement) {
+    return true;
+  }
+  if (target instanceof Node) {
+    const win = target.ownerDocument?.defaultView;
+    if (win && target instanceof win.HTMLElement) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInsideOwnShadowHost(el: HTMLElement): boolean {
+  if (el.tagName.toLowerCase() === SHADOW_HOST_TAG) {
+    return true;
+  }
+  const root = el.getRootNode();
+  return root instanceof ShadowRoot && root.host.tagName.toLowerCase() === SHADOW_HOST_TAG;
 }
 
 function isInputOrTextarea(el: HTMLElement): el is HTMLInputElement | HTMLTextAreaElement {
@@ -39,18 +58,41 @@ function resolveContentEditableRoot(el: HTMLElement): HTMLElement {
   return current;
 }
 
+export function resolveEventTarget(event: Event): EventTarget | null {
+  if (typeof event.composedPath === 'function') {
+    const path = event.composedPath();
+    if (path.length > 0) {
+      return path[0] ?? event.target;
+    }
+  }
+  return event.target;
+}
+
+export function resolveDeepActiveElement(doc: Document): HTMLElement | null {
+  let current: Element | null = doc.activeElement;
+  let depth = 0;
+
+  while (current?.shadowRoot?.activeElement && depth < MAX_SHADOW_ACTIVE_ELEMENT_DEPTH) {
+    current = current.shadowRoot.activeElement;
+    depth += 1;
+  }
+
+  return isHtmlElement(current) ? current : null;
+}
+
 export function resolveEditableElement(target: EventTarget | null): EditableFieldElement | null {
-  if (!isHtmlElement(target)) {
+  const candidate: EventTarget | null = target instanceof Text ? target.parentElement : target;
+  if (!isHtmlElement(candidate)) {
     return null;
   }
-  if (target.tagName.toLowerCase() === SHADOW_HOST_TAG) {
+  if (isInsideOwnShadowHost(candidate)) {
     return null;
   }
-  if (isInputOrTextarea(target)) {
-    return target;
+  if (isInputOrTextarea(candidate)) {
+    return candidate;
   }
-  if (target.isContentEditable) {
-    return resolveContentEditableRoot(target);
+  if (candidate.isContentEditable) {
+    return resolveContentEditableRoot(candidate);
   }
   return null;
 }

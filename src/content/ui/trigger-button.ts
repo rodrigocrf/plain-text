@@ -1,9 +1,10 @@
 import {
+  COLOR_VISION_THEMES,
   DOUBLE_CLICK_DEBOUNCE_MS,
   SINGLE_CLICK_PREVIEW_DELAY_MS,
   type UnderlineTheme,
 } from '@/shared/constants';
-import { createStateIcon, type TriggerVisualState } from '@/content/ui/icons';
+import { createCleanBadgeIcon, createStateIcon, type TriggerVisualState } from '@/content/ui/icons';
 import type { AnchorCoords } from '@/content/ui/tooltip';
 
 export const TRIGGER_SIZE_PX = 24;
@@ -81,9 +82,12 @@ export class TriggerButton {
   private readonly doc: Document;
   private readonly iconSlot: HTMLSpanElement;
   private readonly badgeEl: HTMLSpanElement;
+  private readonly cleanBadgeEl: HTMLSpanElement;
   private state: TriggerVisualState = 'idle';
   private issueCount = 0;
+  private verifiedClean = false;
   private analyzing = false;
+  private theme: UnderlineTheme = COLOR_VISION_THEMES.default;
   private lastTriggeredAtMs = 0;
   private singleClickTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -110,9 +114,18 @@ export class TriggerButton {
     this.badgeEl.setAttribute('data-plain-text-badge', 'true');
     this.badgeEl.hidden = true;
 
+    this.cleanBadgeEl = doc.createElement('span');
+    this.cleanBadgeEl.className = 'pt-trigger-clean-badge';
+    this.cleanBadgeEl.setAttribute('data-plain-text-clean-badge', 'true');
+    this.cleanBadgeEl.setAttribute('aria-hidden', 'true');
+    this.cleanBadgeEl.appendChild(createCleanBadgeIcon(doc));
+    this.cleanBadgeEl.hidden = true;
+
     this.element.appendChild(this.iconSlot);
     this.element.appendChild(this.badgeEl);
+    this.element.appendChild(this.cleanBadgeEl);
 
+    this.setTheme(this.theme);
     this.setState('idle');
     this.bindInteractionListeners(onDoubleClick, onWarmup, onSingleClick);
     parent.appendChild(this.element);
@@ -231,30 +244,79 @@ export class TriggerButton {
     this.element.removeAttribute('data-analyzing');
   }
 
-  public setIssueCount(count: number, theme: UnderlineTheme): void {
-    this.issueCount = Math.max(0, count);
-    this.badgeEl.textContent = this.issueCount > 9 ? '9+' : String(this.issueCount);
+  public setTheme(theme: UnderlineTheme): void {
+    this.theme = theme;
     this.badgeEl.style.backgroundColor = theme.badgeBg;
     this.badgeEl.style.color = theme.badgeText;
+    this.element.style.setProperty('--pt-clean-badge-bg', theme.cleanBadgeBg);
+    this.element.style.setProperty('--pt-clean-badge-text', theme.cleanBadgeText);
+    this.element.style.setProperty('--pt-clean-surface-bg', theme.cleanSurfaceBg);
+    this.element.style.setProperty('--pt-clean-border', theme.cleanBorder);
+    this.element.style.setProperty('--pt-clean-icon-color', theme.cleanIconColor);
+    this.element.style.setProperty('--pt-clean-ring', theme.cleanRing);
+    this.cleanBadgeEl.setAttribute('data-color-profile', theme.profile);
+    this.cleanBadgeEl.setAttribute('data-clean-color', theme.cleanBadgeBg);
+  }
+
+  public setIssueCount(count: number, theme: UnderlineTheme): void {
+    this.issueCount = Math.max(0, count);
+    if (this.issueCount > 0) {
+      this.verifiedClean = false;
+    }
+    this.badgeEl.textContent = this.issueCount > 9 ? '9+' : String(this.issueCount);
+    this.setTheme(theme);
     this.element.setAttribute('data-issue-count', String(this.issueCount));
     this.syncBadgeVisibility();
     this.syncAriaLabel();
   }
 
+  public setVerifiedClean(clean: boolean): void {
+    const next = clean && this.issueCount === 0;
+    if (this.verifiedClean === next) {
+      this.syncBadgeVisibility();
+      return;
+    }
+    this.verifiedClean = next;
+    this.syncBadgeVisibility();
+    this.syncAriaLabel();
+  }
+
+  public isVerifiedClean(): boolean {
+    return this.verifiedClean;
+  }
+
+  private isCleanIndicatorActive(): boolean {
+    return (
+      this.verifiedClean &&
+      this.issueCount === 0 &&
+      (this.state === 'success' || this.state === 'idle')
+    );
+  }
+
   private syncBadgeVisibility(): void {
+    const showClean = this.isCleanIndicatorActive();
     this.badgeEl.hidden = this.state !== 'idle' || this.issueCount <= 0;
+    this.cleanBadgeEl.hidden = !showClean;
+    if (showClean) {
+      this.element.setAttribute('data-clean', 'true');
+      return;
+    }
+    this.element.removeAttribute('data-clean');
   }
 
   private syncAriaLabel(): void {
+    let label = STATE_ARIA_LABELS[this.state];
     if (this.state === 'idle' && this.issueCount > 0) {
       const plural = this.issueCount === 1 ? 'possível ajuste' : 'possíveis ajustes';
-      this.element.setAttribute(
-        'aria-label',
-        `Plain Text: ${String(this.issueCount)} ${plural} — 1 clique para ver detalhes, 2 cliques para corrigir`
-      );
-      return;
+      label = `Plain Text: ${String(this.issueCount)} ${plural} — 1 clique para ver detalhes, 2 cliques para corrigir`;
+    } else if (this.isCleanIndicatorActive()) {
+      label =
+        this.state === 'success'
+          ? 'Plain Text: texto sem erros após a correção'
+          : 'Plain Text: texto revisado sem erros';
     }
-    this.element.setAttribute('aria-label', STATE_ARIA_LABELS[this.state]);
+    this.element.setAttribute('aria-label', label);
+    this.element.title = label;
   }
 
   public getState(): TriggerVisualState {

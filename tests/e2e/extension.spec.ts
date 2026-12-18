@@ -82,12 +82,43 @@ const test = base.extend<ExtensionFixtures>({
   },
 });
 
-function buildGeminiSuccessResponse(correctedText: string): string {
+function readRecordProp(obj: unknown, key: string): unknown {
+  return typeof obj === 'object' && obj !== null ? Reflect.get(obj, key) : undefined;
+}
+
+function extractGeminiUserText(rawBody: string): string {
+  try {
+    const contents = readRecordProp(JSON.parse(rawBody), 'contents');
+    const firstContent: unknown = Array.isArray(contents) ? contents[0] : undefined;
+    const parts = readRecordProp(firstContent, 'parts');
+    const firstPart: unknown = Array.isArray(parts) ? parts[0] : undefined;
+    const text = readRecordProp(firstPart, 'text');
+    return typeof text === 'string' ? text : rawBody;
+  } catch {
+    return rawBody;
+  }
+}
+
+function buildGeminiSuccessResponse(
+  correctedText: string,
+  explanations?: ReadonlyArray<{
+    readonly original: string;
+    readonly corrected: string;
+    readonly rule: string;
+  }>
+): string {
   return JSON.stringify({
     candidates: [
       {
         content: {
-          parts: [{ text: JSON.stringify({ correctedText }) }],
+          parts: [
+            {
+              text: JSON.stringify({
+                correctedText,
+                ...(explanations ? { explanations } : {}),
+              }),
+            },
+          ],
         },
       },
     ],
@@ -204,12 +235,18 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await trigger.dblclick();
 
     await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(trigger).toHaveAttribute('data-clean', 'true');
+    const cleanBadge = page.locator('plain-text-host >> [data-plain-text-clean-badge="true"]');
+    await expect(cleanBadge).toBeVisible();
+    await expect(cleanBadge).toHaveAttribute('data-clean-color', '#15803d');
     await expect(input).toHaveValue('Nós vamos amanhã cedo.');
 
     const undoBtn = page.locator('plain-text-host >> [data-action="undo"]');
     await expect(undoBtn).toBeVisible();
     await undoBtn.click();
     await expect(input).toHaveValue('Nos vai amanha cedo');
+    await expect(cleanBadge).toBeHidden();
+    await expect(trigger).not.toHaveAttribute('data-clean', 'true');
 
     // 4. Revisa campo controlado estilo React
     const reactInput = page.locator('#react-controlled-input');
@@ -537,9 +574,16 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await expect(badge).toHaveText('3');
     expect(generateCalls).toBe(1);
 
-    // Duplo clique aplica instantaneamente do cache (0 novas chamadas HTTP) e exibe contagem idêntica (3 correções)
+    // Duplo clique aplica instantaneamente do cache (0 novas chamadas HTTP), exibe contagem idêntica (3 correções) e marca ícone como sem erros
+    const cleanBadge = page.locator('plain-text-host >> [data-plain-text-clean-badge="true"]');
+    await expect(cleanBadge).toBeHidden();
     await trigger.dblclick();
     await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(trigger).toHaveAttribute('data-clean', 'true');
+    await expect(badge).toBeHidden();
+    await expect(cleanBadge).toBeVisible();
+    await expect(cleanBadge).toHaveAttribute('data-color-profile', 'protanopia');
+    await expect(cleanBadge).toHaveAttribute('data-clean-color', '#b45309');
     await expect(textarea).toHaveValue(
       'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
     );
@@ -597,6 +641,7 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     extensionId,
     fixtureUrl,
   }) => {
+    let aceitoAiCalls = 0;
     await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
       const url = route.request().url();
       if (url.endsWith('/v1beta/models')) {
@@ -604,6 +649,23 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
           status: 200,
           contentType: 'application/json',
           body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      const userText = extractGeminiUserText(route.request().postData() ?? '');
+      if (userText.includes('Aceito mas')) {
+        aceitoAiCalls += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildGeminiSuccessResponse('Aceito, mas não concordo com você.', [
+            {
+              original: 'Aceito mas',
+              corrected: 'Aceito, mas',
+              rule: 'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.',
+            },
+          ]),
         });
         return;
       }
@@ -669,7 +731,9 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await expect(issueCard).toHaveAttribute('data-mode', 'hover');
     await expect(issueCard).toContainText('paralelos,');
     await expect(issueCard).toContainText('paralelos;');
-    await expect(issueCard).toContainText('Trocar vírgula por ponto e vírgula');
+    await expect(issueCard).toContainText(
+      'Usa-se ponto e vírgula antes de "porém" para marcar pausa maior entre orações coordenadas.'
+    );
 
     // Hover sobre o 3º trecho sublinhado ("consequentimente") -> atualiza descrição no hover
     const thirdAiUnderline = underlineLayer.locator('svg.pt-underline-svg[data-issue-index="2"]');
@@ -680,9 +744,8 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     }
     await expect(issueCard).toContainText('consequentimente');
     await expect(issueCard).toContainText('consequentemente,');
-    await expect(issueCard).toContainText(
-      'Corrigir ortografia ou concordância e adicionar vírgula'
-    );
+    await expect(issueCard).toContainText('norma ortográfica');
+    await expect(issueCard).toContainText('expressão intercalada');
 
     // Move o cursor para fora do campo -> hover card desaparece
     await page.mouse.move(5, 5);
@@ -693,11 +756,9 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await expect(issueCard).toBeVisible();
     await expect(issueCard).toHaveAttribute('data-mode', 'summary');
     await expect(issueCard).toContainText('3 ajustes sugeridos');
-    await expect(issueCard).toContainText('Trocar vírgula por ponto e vírgula');
-    await expect(issueCard).toContainText('Adicionar vírgula');
-    await expect(issueCard).toContainText(
-      'Corrigir ortografia ou concordância e adicionar vírgula'
-    );
+    await expect(issueCard).toContainText('Usa-se ponto e vírgula antes de "porém"');
+    await expect(issueCard).toContainText('isolar a expressão intercalada "consequentemente"');
+    await expect(issueCard).toContainText('norma ortográfica');
     await expect(textarea).toHaveValue(
       'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.'
     );
@@ -711,6 +772,35 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await expect(issueCard).toBeHidden();
     await expect(textarea).toHaveValue(
       'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
+    );
+
+    // 3. Exemplo de regra contextual: vírgula antes de "mas" indicando oposição
+    await textarea.click();
+    await textarea.fill('Aceito mas não concordo com você.');
+    await expect.poll(() => aceitoAiCalls, { timeout: 6_000 }).toBe(1);
+    await expect(underlineLayer).toHaveAttribute('data-issue-count', '1', { timeout: 6_000 });
+    const masRuleUnderline = underlineLayer.locator('svg.pt-underline-svg[data-issue-index="0"]');
+    // Aguarda a âncora da IA ("Aceito") substituir a âncora offline ("mas")
+    await expect
+      .poll(
+        async () => {
+          const box = await masRuleUnderline.boundingBox();
+          return box ? Math.round(box.width) : 0;
+        },
+        { timeout: 3_000 }
+      )
+      .toBeGreaterThan(30);
+    const masBox = await masRuleUnderline.boundingBox();
+    expect(masBox).not.toBeNull();
+    if (masBox) {
+      await page.mouse.move(masBox.x + masBox.width / 2, masBox.y - 5);
+    }
+    await expect(issueCard).toBeVisible();
+    await expect(issueCard).toHaveAttribute('data-mode', 'hover');
+    await expect(issueCard).toContainText('Aceito');
+    await expect(issueCard).toContainText('Aceito,');
+    await expect(issueCard).toContainText(
+      'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.'
     );
   });
 });

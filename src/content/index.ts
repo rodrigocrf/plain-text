@@ -20,7 +20,12 @@ import {
 import { logSafe } from '@/shared/logger';
 import type { SpellcheckWordSpan } from '@/shared/messages';
 import { STORAGE_KEYS } from '@/shared/storage-schema';
-import { detectEligibleField, type EditableFieldElement } from '@/content/field-detector';
+import {
+  detectEligibleField,
+  resolveDeepActiveElement,
+  resolveEventTarget,
+  type EditableFieldElement,
+} from '@/content/field-detector';
 import {
   captureFieldSnapshot,
   hasFieldChangedSinceSnapshot,
@@ -49,7 +54,28 @@ import { UnderlineOverlay } from '@/content/ui/underline-overlay';
 
 const ONBOARDING_STORAGE_KEY = 'hasSeenOnboardingTooltip';
 const SENTENCE_END_PATTERN = /[.!?…]\s*$/;
-const DEFAULT_ISSUE_DESCRIPTION = 'Possível ajuste de ortografia, pontuação ou concordância';
+const DEFAULT_ISSUE_DESCRIPTION =
+  'Este trecho pode divergir das regras de ortografia, pontuação ou concordância do português.';
+const FNV1A_OFFSET_A = 0x811c9dc5;
+const FNV1A_OFFSET_B = 0x9e3779b1;
+const FNV1A_PRIME = 0x01000193;
+
+interface CachedFieldAiPreview {
+  readonly textFingerprint: string;
+  readonly issues: readonly SpellcheckWordSpan[];
+  readonly verifiedClean: boolean;
+}
+
+function computeTextFingerprint(text: string): string {
+  let hashA = FNV1A_OFFSET_A;
+  let hashB = FNV1A_OFFSET_B;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    hashA = Math.imul(hashA ^ code, FNV1A_PRIME);
+    hashB = Math.imul(hashB ^ (code + i), FNV1A_PRIME);
+  }
+  return `${String(text.length)}:${(hashA >>> 0).toString(16)}:${(hashB >>> 0).toString(16)}`;
+}
 
 function readNormalizedFieldText(field: EditableFieldElement): string {
   if (isFormTextControl(field)) {
@@ -358,6 +384,7 @@ class FieldUiController {
   private readonly allowLocalhostHttp: boolean;
   private readonly onboardingStorage: OnboardingStorage;
   private readonly undoManager = new UndoManager();
+  private readonly fieldAiCache = new WeakMap<EditableFieldElement, CachedFieldAiPreview>();
   private readonly spellcheckFetcher: SpellcheckFetcher;
   private readonly aiPreviewFetcher: AiPreviewFetcher;
   private readonly warmupRequester: WarmupRequester;
@@ -393,6 +420,7 @@ class FieldUiController {
   private aiPreviewRetriedVersion = -1;
   private highlightContentVersion = -1;
   private rafId: number | null = null;
+  private deferredFocusRafId: number | null = null;
   private spellcheckTimer: ReturnType<typeof setTimeout> | null = null;
   private aiPreviewTimer: ReturnType<typeof setTimeout> | null = null;
   private spellcheckSeq = 0;
@@ -468,6 +496,7 @@ class FieldUiController {
         this.handleTriggerSingleClick();
       }
     );
+    triggerButton.setTheme(underlineOverlay.getTheme());
     const tooltip = new OnboardingTooltip(shadowHost.container, this.doc);
     const popover = this.createPopover(
       shadowHost.container,
@@ -523,6 +552,7 @@ class FieldUiController {
           this.lastAiPreviewedText = '';
           this.aiPreviewedContentVersion = -1;
           this.aiPreviewRetriedVersion = -1;
+          this.triggerButton.setVerifiedClean(false);
           this.clearCorrectionHighlights();
           this.schedulePositionUpdate();
           this.scheduleSpellcheck(field, 0);
@@ -550,6 +580,7 @@ class FieldUiController {
           if (this.activeField) {
             this.onUndoRequested(this.activeField);
             this.popover.hide();
+            this.triggerButton.setVerifiedClean(false);
             this.triggerButton.setState('idle');
           }
         },
@@ -597,15 +628,19 @@ class FieldUiController {
     this.doc.addEventListener('focusin', this.handleFocusIn, true);
     this.doc.addEventListener('focusout', this.handleFocusOut, true);
     this.doc.addEventListener('input', this.handleUserInput, true);
+    this.doc.addEventListener('click', this.handleDocumentClick, true);
     this.doc.addEventListener('mousemove', this.handleMouseMove, { passive: true });
     this.doc.addEventListener('pointerdown', this.handleOutsidePointerDown, true);
     this.doc.addEventListener('keydown', this.handleKeyDown, true);
+    this.doc.addEventListener('visibilitychange', this.handleVisibilityChange);
+    this.win.addEventListener('focus', this.handleWindowFocus);
     this.win.addEventListener('scroll', this.handleViewportChange, {
       capture: true,
       passive: true,
     });
     this.win.addEventListener('resize', this.handleViewportChange, { passive: true });
     getChromeStorageOnChanged()?.addListener(this.handleStorageChanged);
+    this.syncActiveElement();
 
     return () => {
       this.destroy();
@@ -656,6 +691,9 @@ class FieldUiController {
         this.tooltip.hide();
         this.triggerButton.setDescribedBy(null);
       }
+      if (!this.activeField) {
+        this.syncActiveElement();
+      }
     } catch {
       this.hasSeenTooltip = false;
       logSafe('warn', { event: 'onboarding_storage_read_failed' });
@@ -684,6 +722,7 @@ class FieldUiController {
     this.realtimeAiPreviewEnabled = aiPreviewEnabled;
     this.colorVisionProfile = profile;
     this.underlineOverlay.setColorVisionProfile(profile);
+    this.triggerButton.setTheme(this.underlineOverlay.getTheme());
 
     const activeField = this.activeField?.isConnected ? this.activeField : null;
     if (activeField) {
@@ -703,12 +742,57 @@ class FieldUiController {
     this.syncAiPreviewPreferenceChange(prevCanAi, activeField);
   }
 
+  private tryRestoreCachedCleanStatus(field: EditableFieldElement): boolean {
+    const cached = this.fieldAiCache.get(field);
+    if (!cached || !cached.verifiedClean || cached.issues.length > 0) {
+      return false;
+    }
+    const currentText = captureFieldSnapshot(field).fullText;
+    if (
+      currentText.trim().length === 0 ||
+      cached.textFingerprint !== computeTextFingerprint(currentText)
+    ) {
+      return false;
+    }
+    this.lastAiPreviewedText = currentText;
+    this.aiPreviewedContentVersion = this.fieldContentVersion;
+    this.applyDetectedIssues(field, currentText, this.fieldContentVersion, [], true);
+    return true;
+  }
+
+  private tryRestoreCachedAiPreview(field: EditableFieldElement): boolean {
+    if (!this.canRunAiPreview()) {
+      return false;
+    }
+    const cached = this.fieldAiCache.get(field);
+    if (!cached) {
+      return false;
+    }
+    const currentText = captureFieldSnapshot(field).fullText;
+    if (cached.textFingerprint !== computeTextFingerprint(currentText)) {
+      return false;
+    }
+    this.lastAiPreviewedText = currentText;
+    this.aiPreviewedContentVersion = this.fieldContentVersion;
+    this.applyDetectedIssues(
+      field,
+      currentText,
+      this.fieldContentVersion,
+      cached.issues,
+      cached.verifiedClean
+    );
+    return true;
+  }
+
   private schedulePendingAiPreviewIfNeeded(field: EditableFieldElement): void {
     if (
       this.canRunAiPreview() &&
       this.aiPreviewedContentVersion !== this.fieldContentVersion &&
       this.triggerButton.getState() === 'idle'
     ) {
+      if (this.tryRestoreCachedAiPreview(field)) {
+        return;
+      }
       this.scheduleAiPreview(field, this.aiPreviewFocusDelayMs);
     }
   }
@@ -738,6 +822,7 @@ class FieldUiController {
     this.aiPreviewedContentVersion = -1;
     this.aiPreviewRetriedVersion = -1;
     this.lastAiPreviewedText = '';
+    this.triggerButton.setVerifiedClean(false);
     const state = this.triggerButton.getState();
     if (state === 'success' || state === 'error') {
       this.popover.hide();
@@ -753,11 +838,78 @@ class FieldUiController {
     }
   }
 
-  private readonly handleUserInput = (event: Event): void => {
-    if (this.isApplyingChange || !this.activeField) {
+  private isInsideOwnUi(target: EventTarget | null): boolean {
+    if (!(target instanceof Node)) {
+      return false;
+    }
+    if (this.shadowHost.hostElement.contains(target)) {
+      return true;
+    }
+    const root = target.getRootNode();
+    return root instanceof ShadowRoot && root.host === this.shadowHost.hostElement;
+  }
+
+  private cancelDeferredFocusSync(): void {
+    if (this.deferredFocusRafId !== null) {
+      this.win.cancelAnimationFrame(this.deferredFocusRafId);
+      this.deferredFocusRafId = null;
+    }
+  }
+
+  private scheduleDeferredFocusSync(candidate: EditableFieldElement): void {
+    this.cancelDeferredFocusSync();
+    this.deferredFocusRafId = this.win.requestAnimationFrame(() => {
+      this.deferredFocusRafId = null;
+      if (this.isDomainDisabled || !candidate.isConnected) {
+        return;
+      }
+      const active = resolveDeepActiveElement(this.doc);
+      if (active && (active === candidate || candidate.contains(active))) {
+        this.syncActiveElement();
+      }
+    });
+  }
+
+  private syncActiveElement(): void {
+    if (this.isDomainDisabled) {
+      this.detachField();
       return;
     }
-    if (!(event.target instanceof Node) || !this.activeField.contains(event.target)) {
+    const active = resolveDeepActiveElement(this.doc);
+    if (!active || this.isInsideOwnUi(active)) {
+      return;
+    }
+    const detected = detectEligibleField(active, {
+      allowLocalhostHttp: this.allowLocalhostHttp,
+    });
+    if (detected?.eligibility.allowed) {
+      this.attachField(detected.element);
+    }
+  }
+
+  private isTargetInsideActiveField(target: EventTarget | null): boolean {
+    return this.activeField !== null && target instanceof Node && this.activeField.contains(target);
+  }
+
+  private tryAttachFromFallbackTarget(target: EventTarget | null): void {
+    const detected = detectEligibleField(target ?? resolveDeepActiveElement(this.doc), {
+      allowLocalhostHttp: this.allowLocalhostHttp,
+    });
+    if (detected?.eligibility.allowed) {
+      this.attachField(detected.element);
+    }
+  }
+
+  private readonly handleUserInput = (event: Event): void => {
+    if (this.isApplyingChange || this.isDomainDisabled) {
+      return;
+    }
+    const target = resolveEventTarget(event);
+    if (!this.isTargetInsideActiveField(target)) {
+      this.tryAttachFromFallbackTarget(target);
+      return;
+    }
+    if (!this.activeField) {
       return;
     }
     const nextText = readNormalizedFieldText(this.activeField);
@@ -769,17 +921,28 @@ class FieldUiController {
   };
 
   private readonly handleFocusIn = (event: FocusEvent): void => {
+    const target = resolveEventTarget(event);
+    if (this.isInsideOwnUi(target)) {
+      return;
+    }
     if (this.isDomainDisabled) {
       this.detachField();
       return;
     }
 
-    const detected = detectEligibleField(event.target, {
+    const detected = detectEligibleField(target, {
       allowLocalhostHttp: this.allowLocalhostHttp,
     });
 
     if (!detected || !detected.eligibility.allowed) {
       this.detachField();
+      if (
+        detected &&
+        !detected.eligibility.allowed &&
+        detected.eligibility.reason === 'HIDDEN_FIELD'
+      ) {
+        this.scheduleDeferredFocusSync(detected.element);
+      }
       return;
     }
 
@@ -787,21 +950,69 @@ class FieldUiController {
   };
 
   private readonly handleFocusOut = (event: FocusEvent): void => {
-    const nextTarget = event.relatedTarget;
-    if (nextTarget instanceof Node && this.shadowHost.hostElement.contains(nextTarget)) {
+    if (!this.activeField) {
       return;
     }
-    if (nextTarget instanceof HTMLElement && this.activeField?.contains(nextTarget)) {
+    const blurredTarget = resolveEventTarget(event);
+    if (
+      blurredTarget instanceof Node &&
+      !this.activeField.contains(blurredTarget) &&
+      !this.isInsideOwnUi(blurredTarget)
+    ) {
+      return;
+    }
+    const nextTarget = event.relatedTarget;
+    if (this.isInsideOwnUi(nextTarget)) {
+      return;
+    }
+    if (nextTarget instanceof Node && this.activeField.contains(nextTarget)) {
       return;
     }
     this.detachField();
+  };
+
+  private readonly handleDocumentClick = (event: Event): void => {
+    if (this.activeField || this.isDomainDisabled) {
+      return;
+    }
+    if (this.isInsideOwnUi(resolveEventTarget(event))) {
+      return;
+    }
+    this.syncActiveElement();
+  };
+
+  private readonly handleWindowFocus = (): void => {
+    if (!this.activeField) {
+      this.syncActiveElement();
+      return;
+    }
+    this.schedulePositionUpdate();
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (!this.doc.hidden && !this.activeField) {
+      this.syncActiveElement();
+    }
   };
 
   private readonly handleViewportChange = (): void => {
     this.schedulePositionUpdate();
   };
 
+  private startInitialFieldChecks(field: EditableFieldElement): void {
+    if (!this.realtimeSpellcheckEnabled) {
+      this.tryRestoreCachedCleanStatus(field);
+      return;
+    }
+    if (this.tryRestoreCachedAiPreview(field) || this.tryRestoreCachedCleanStatus(field)) {
+      return;
+    }
+    this.scheduleSpellcheck(field, 0);
+    this.scheduleAiPreview(field, this.aiPreviewFocusDelayMs);
+  }
+
   private attachField(field: EditableFieldElement): void {
+    this.cancelDeferredFocusSync();
     const fieldChanged = this.activeField !== field;
     if (fieldChanged) {
       this.resizeObserver?.disconnect();
@@ -827,13 +1038,13 @@ class FieldUiController {
       }
     }
     this.updateOverlayPosition();
-    if (fieldChanged && this.realtimeSpellcheckEnabled) {
-      this.scheduleSpellcheck(field, 0);
-      this.scheduleAiPreview(field, this.aiPreviewFocusDelayMs);
+    if (fieldChanged) {
+      this.startInitialFieldChecks(field);
     }
   }
 
   private detachField(): void {
+    this.cancelDeferredFocusSync();
     this.resizeObserver?.disconnect();
     this.contentMutationObserver?.disconnect();
     this.clearSpellcheckState();
@@ -885,6 +1096,7 @@ class FieldUiController {
     this.currentIssues = [];
     this.triggerButton.setAnalyzing(false);
     this.underlineOverlay.clear();
+    this.triggerButton.setVerifiedClean(false);
     this.triggerButton.setIssueCount(0, this.underlineOverlay.getTheme());
     this.hideIssueCard();
   }
@@ -1042,6 +1254,7 @@ class FieldUiController {
     this.lastSpellcheckedText = text;
     this.spellcheckedContentVersion = version;
     this.underlineOverlay.clear();
+    this.triggerButton.setVerifiedClean(false);
     this.triggerButton.setIssueCount(0, this.underlineOverlay.getTheme());
     if (this.issueCard.getMode() === 'hover') {
       this.hideIssueCard();
@@ -1162,19 +1375,38 @@ class FieldUiController {
 
     this.lastAiPreviewedText = text;
     this.aiPreviewedContentVersion = startedVersion;
-    this.applyDetectedIssues(field, text, startedVersion, result.issues);
+    const verifiedClean = result.issues.length === 0 && text.trim().length > 0;
+    this.fieldAiCache.set(field, {
+      textFingerprint: computeTextFingerprint(text),
+      issues: result.issues,
+      verifiedClean,
+    });
+    this.applyDetectedIssues(field, text, startedVersion, result.issues, verifiedClean);
+  }
+
+  private isSameDetectedIssuesState(
+    text: string,
+    version: number,
+    issues: readonly SpellcheckWordSpan[],
+    nextClean: boolean
+  ): boolean {
+    return (
+      this.spellcheckedContentVersion === version &&
+      this.lastSpellcheckedText === text &&
+      this.triggerButton.isVerifiedClean() === nextClean &&
+      areSpansEqual(this.currentIssues, issues)
+    );
   }
 
   private applyDetectedIssues(
     field: EditableFieldElement,
     text: string,
     version: number,
-    issues: readonly SpellcheckWordSpan[]
+    issues: readonly SpellcheckWordSpan[],
+    verifiedClean = false
   ): void {
-    const unchanged =
-      this.spellcheckedContentVersion === version &&
-      this.lastSpellcheckedText === text &&
-      areSpansEqual(this.currentIssues, issues);
+    const nextClean = verifiedClean && issues.length === 0 && text.trim().length > 0;
+    const unchanged = this.isSameDetectedIssuesState(text, version, issues, nextClean);
     this.lastSpellcheckedText = text;
     this.spellcheckedContentVersion = version;
     if (unchanged) {
@@ -1184,8 +1416,12 @@ class FieldUiController {
       return;
     }
     this.currentIssues = issues;
+    if (issues.length > 0 && this.triggerButton.getState() === 'success') {
+      this.triggerButton.setState('idle');
+    }
     this.renderActiveUnderlines(field);
     this.triggerButton.setIssueCount(issues.length, this.underlineOverlay.getTheme());
+    this.triggerButton.setVerifiedClean(nextClean);
     this.refreshOpenIssueCard(field);
   }
 
@@ -1226,6 +1462,7 @@ class FieldUiController {
       return;
     }
 
+    this.shadowHost.ensureMounted();
     const rect = this.activeField.getBoundingClientRect();
     const coords = computeTriggerCoords(rect, this.win.innerWidth, this.win.innerHeight);
     if (!coords) {
@@ -1383,7 +1620,7 @@ class FieldUiController {
     if (this.issueCard.getMode() !== 'summary') {
       return;
     }
-    if (event.target instanceof Node && this.shadowHost.hostElement.contains(event.target)) {
+    if (this.isInsideOwnUi(resolveEventTarget(event))) {
       return;
     }
     this.hideIssueCard();
@@ -1392,6 +1629,10 @@ class FieldUiController {
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
     if (event.key === 'Escape' && this.issueCard.isVisible()) {
       this.hideIssueCard();
+      return;
+    }
+    if (!this.activeField && !this.isDomainDisabled) {
+      this.syncActiveElement();
     }
   };
 
@@ -1401,6 +1642,9 @@ class FieldUiController {
     }
     if (this.isAiPreviewInFlight) {
       return 'Analisando texto para identificar o que será corrigido...';
+    }
+    if (this.triggerButton.isVerifiedClean()) {
+      return 'Nenhum erro encontrado neste texto.';
     }
     if (!this.realtimeSpellcheckEnabled) {
       return 'A verificação em tempo real está desativada. Dê dois cliques no ícone para revisar.';
@@ -1439,6 +1683,7 @@ class FieldUiController {
       {
         items,
         isAnalyzing: this.isAiPreviewInFlight,
+        isClean: this.triggerButton.isVerifiedClean(),
         emptyMessage: this.resolveSummaryEmptyMessage(sourceText),
         ...(footerHint !== undefined ? { footerHint } : {}),
         theme: this.underlineOverlay.getTheme(),
@@ -1536,8 +1781,26 @@ class FieldUiController {
       return;
     }
 
+    this.triggerButton.setVerifiedClean(false);
     this.triggerButton.setState('error');
     this.popover.showError(outcome.error, refreshedCoords, this.win.innerWidth);
+  }
+
+  private recordCleanRevisionCache(field: EditableFieldElement, outcome: RevisionOutcome): boolean {
+    const resolvedFullText = outcome.appliedFullText ?? this.lastObservedFieldText;
+    const isClean =
+      !outcome.wasPartialSelection &&
+      (resolvedFullText.trim().length > 0 || outcome.correctionCount > 0);
+    if (!outcome.wasPartialSelection && outcome.appliedFullText !== undefined) {
+      this.lastAiPreviewedText = outcome.appliedFullText;
+      this.aiPreviewedContentVersion = this.fieldContentVersion;
+      this.fieldAiCache.set(field, {
+        textFingerprint: computeTextFingerprint(outcome.appliedFullText),
+        issues: [],
+        verifiedClean: isClean,
+      });
+    }
+    return isClean;
   }
 
   private applyRevisionSuccessUi(
@@ -1548,11 +1811,9 @@ class FieldUiController {
     this.fieldContentVersion += 1;
     this.lastObservedFieldText = readNormalizedFieldText(field);
     this.clearSpellcheckState();
-    if (!outcome.wasPartialSelection && outcome.appliedFullText !== undefined) {
-      this.lastAiPreviewedText = outcome.appliedFullText;
-      this.aiPreviewedContentVersion = this.fieldContentVersion;
-    }
+    const isCleanAfterRevision = this.recordCleanRevisionCache(field, outcome);
     this.triggerButton.setState('success');
+    this.triggerButton.setVerifiedClean(isCleanAfterRevision);
     this.popover.showSuccess(outcome.correctionCount, outcome.canUndo, coords, this.win.innerWidth);
     if (
       outcome.correctedSpans &&
@@ -1593,6 +1854,7 @@ class FieldUiController {
       this.win.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.cancelDeferredFocusSync();
     this.clearSpellcheckTimers();
     this.clearCorrectionHighlights();
     this.clearHoverHideTimer();
@@ -1601,9 +1863,12 @@ class FieldUiController {
     this.doc.removeEventListener('focusin', this.handleFocusIn, true);
     this.doc.removeEventListener('focusout', this.handleFocusOut, true);
     this.doc.removeEventListener('input', this.handleUserInput, true);
+    this.doc.removeEventListener('click', this.handleDocumentClick, true);
     this.doc.removeEventListener('mousemove', this.handleMouseMove);
     this.doc.removeEventListener('pointerdown', this.handleOutsidePointerDown, true);
     this.doc.removeEventListener('keydown', this.handleKeyDown, true);
+    this.doc.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    this.win.removeEventListener('focus', this.handleWindowFocus);
     this.win.removeEventListener('scroll', this.handleViewportChange, true);
     this.win.removeEventListener('resize', this.handleViewportChange);
     getChromeStorageOnChanged()?.removeListener(this.handleStorageChanged);

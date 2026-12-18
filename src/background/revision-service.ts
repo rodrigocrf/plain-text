@@ -1,4 +1,9 @@
-import type { AIProvider, ConnectionCheckOutput, RevisionOutput } from '@/core/ai/ai-provider';
+import type {
+  AIProvider,
+  ConnectionCheckOutput,
+  CorrectionExplanation,
+  RevisionOutput,
+} from '@/core/ai/ai-provider';
 import {
   createRevisionError,
   err,
@@ -48,15 +53,22 @@ const MAX_CONCURRENT_CHUNKS = 3;
 interface CachedChunkValue {
   readonly correctedText: string;
   readonly correctionCount: number;
+  readonly explanations?: readonly CorrectionExplanation[];
 }
 
 interface ChunkOutcome {
   readonly chunk: TextChunk;
   readonly correctionCount: number;
+  readonly explanations?: readonly CorrectionExplanation[];
 }
 
 type PlannedChunkItem =
-  | { readonly kind: 'resolved'; readonly chunk: TextChunk; readonly correctionCount: number }
+  | {
+      readonly kind: 'resolved';
+      readonly chunk: TextChunk;
+      readonly correctionCount: number;
+      readonly explanations?: readonly CorrectionExplanation[];
+    }
   | { readonly kind: 'pending'; readonly chunk: TextChunk };
 
 class VolatileTtlCache<T> {
@@ -153,11 +165,13 @@ function cacheChunkPair(
   language: SupportedLanguage,
   originalText: string,
   correctedText: string,
-  correctionCount: number
+  correctionCount: number,
+  explanations?: readonly CorrectionExplanation[]
 ): void {
   cache.set(buildTextCacheKey(providerId, language, originalText), {
     correctedText,
     correctionCount,
+    ...(explanations && explanations.length > 0 ? { explanations } : {}),
   });
   if (correctedText !== originalText) {
     cache.set(buildTextCacheKey(providerId, language, correctedText), {
@@ -167,12 +181,26 @@ function cacheChunkPair(
   }
 }
 
+function filterExplanationsForParagraph(
+  origParagraph: string,
+  explanations: readonly CorrectionExplanation[] | undefined
+): readonly CorrectionExplanation[] | undefined {
+  if (!explanations || explanations.length === 0) {
+    return undefined;
+  }
+  const relevant = explanations.filter(
+    (exp) => exp.original.length > 0 && origParagraph.includes(exp.original)
+  );
+  return relevant.length > 0 ? relevant : undefined;
+}
+
 function seedParagraphCacheEntries(
   cache: VolatileTtlCache<CachedChunkValue>,
   providerId: ProviderId,
   language: SupportedLanguage,
   originalText: string,
-  correctedText: string
+  correctedText: string,
+  explanations?: readonly CorrectionExplanation[]
 ): void {
   const origParagraphs = splitIntoParagraphs(originalText);
   if (origParagraphs.length <= 1) {
@@ -186,7 +214,15 @@ function seedParagraphCacheEntries(
     const orig = origParagraphs[i]?.text ?? '';
     const corr = corrParagraphs[i]?.text ?? '';
     if (orig.trim().length > 0 && corr.trim().length > 0) {
-      cacheChunkPair(cache, providerId, language, orig, corr, countCorrections(orig, corr));
+      cacheChunkPair(
+        cache,
+        providerId,
+        language,
+        orig,
+        corr,
+        countCorrections(orig, corr),
+        filterExplanationsForParagraph(orig, explanations)
+      );
     }
   }
 }
@@ -224,6 +260,7 @@ function planRevisionChunks(
         kind: 'resolved',
         chunk: { text: cached.correctedText, separatorAfter: unit.separatorAfter },
         correctionCount: cached.correctionCount,
+        ...(cached.explanations ? { explanations: cached.explanations } : {}),
       });
       continue;
     }
@@ -260,18 +297,21 @@ async function reviseSingleChunk(
     params.language,
     chunk.text,
     res.value.correctedText,
-    res.value.correctionCount
+    res.value.correctionCount,
+    res.value.explanations
   );
   seedParagraphCacheEntries(
     chunkCache,
     provider.id,
     params.language,
     chunk.text,
-    res.value.correctedText
+    res.value.correctedText,
+    res.value.explanations
   );
   return ok({
     chunk: { text: res.value.correctedText, separatorAfter: chunk.separatorAfter },
     correctionCount: res.value.correctionCount,
+    ...(res.value.explanations ? { explanations: res.value.explanations } : {}),
   });
 }
 
@@ -315,6 +355,7 @@ function assemblePlannedResult(
   providerId: ProviderId
 ): RevisionOutput {
   const revisedChunks: TextChunk[] = [];
+  const explanations: CorrectionExplanation[] = [];
   let totalCorrections = 0;
   let pendingIdx = 0;
 
@@ -322,6 +363,9 @@ function assemblePlannedResult(
     if (item.kind === 'resolved') {
       revisedChunks.push(item.chunk);
       totalCorrections += item.correctionCount;
+      if (item.explanations) {
+        explanations.push(...item.explanations);
+      }
       continue;
     }
     const outcome = pendingOutcomes[pendingIdx];
@@ -329,6 +373,9 @@ function assemblePlannedResult(
     if (outcome) {
       revisedChunks.push(outcome.chunk);
       totalCorrections += outcome.correctionCount;
+      if (outcome.explanations) {
+        explanations.push(...outcome.explanations);
+      }
     }
   }
 
@@ -336,6 +383,7 @@ function assemblePlannedResult(
     correctedText: reassembleChunks(revisedChunks),
     providerId,
     correctionCount: totalCorrections,
+    ...(explanations.length > 0 ? { explanations } : {}),
   };
 }
 
@@ -375,7 +423,8 @@ export class RevisionService {
     this.volatileCache.set(buildTextCacheKey(providerId, language, originalText), output);
     if (output.correctedText !== originalText) {
       this.volatileCache.set(buildTextCacheKey(providerId, language, output.correctedText), {
-        ...output,
+        correctedText: output.correctedText,
+        providerId: output.providerId,
         correctionCount: 0,
       });
     }
@@ -589,7 +638,11 @@ export class RevisionService {
 
     return {
       source: 'ai',
-      issues: computeErrorSpansFromDiff(params.text, result.value.correctedText),
+      issues: computeErrorSpansFromDiff(
+        params.text,
+        result.value.correctedText,
+        result.value.explanations
+      ),
     };
   }
 

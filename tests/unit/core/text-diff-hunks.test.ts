@@ -124,7 +124,7 @@ describe('computeTextDiffHunks', () => {
     ]);
   });
 
-  it('gera descrições breves e sugestões exatas para cada categoria de correção', () => {
+  it('gera descrições voltadas à regra e sugestões exatas para cada categoria de correção', () => {
     const cases: ReadonlyArray<{
       readonly original: string;
       readonly corrected: string;
@@ -135,6 +135,17 @@ describe('computeTextDiffHunks', () => {
       }>;
     }> = [
       {
+        original: 'Aceito mas não concordo com você.',
+        corrected: 'Aceito, mas não concordo com você.',
+        expected: [
+          {
+            excerpt: 'Aceito',
+            description: 'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.',
+            suggestion: 'Aceito,',
+          },
+        ],
+      },
+      {
         original:
           'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.',
         corrected:
@@ -142,17 +153,20 @@ describe('computeTextDiffHunks', () => {
         expected: [
           {
             excerpt: 'paralelos,',
-            description: 'Trocar vírgula por ponto e vírgula',
+            description:
+              'Usa-se ponto e vírgula antes de "porém" para marcar pausa maior entre orações coordenadas.',
             suggestion: 'paralelos;',
           },
           {
             excerpt: 'e',
-            description: 'Adicionar vírgula',
+            description:
+              'Deve haver vírgula para isolar a expressão intercalada "consequentemente" na frase.',
             suggestion: 'e,',
           },
           {
             excerpt: 'consequentimente',
-            description: 'Corrigir ortografia ou concordância e adicionar vírgula',
+            description:
+              'A grafia ou flexão da palavra deve seguir a norma ortográfica e gramatical do português; deve haver vírgula para fechar o isolamento da expressão intercalada na frase.',
             suggestion: 'consequentemente,',
           },
         ],
@@ -160,7 +174,14 @@ describe('computeTextDiffHunks', () => {
       {
         original: 'O sistema, parou ontem.',
         corrected: 'O sistema parou ontem.',
-        expected: [{ excerpt: 'sistema,', description: 'Remover vírgula', suggestion: 'sistema' }],
+        expected: [
+          {
+            excerpt: 'sistema,',
+            description:
+              'Não se usa vírgula separando termos ligados diretamente na oração (como sujeito e verbo).',
+            suggestion: 'sistema',
+          },
+        ],
       },
       {
         original: 'inicio com amanha e café ?',
@@ -168,13 +189,20 @@ describe('computeTextDiffHunks', () => {
         expected: [
           {
             excerpt: 'inicio',
-            description: 'Corrigir maiúscula e acentuação',
+            description:
+              'A frase deve iniciar com letra maiúscula e a palavra exige acento gráfico pela regra de tonicidade.',
             suggestion: 'Início',
           },
-          { excerpt: 'amanha', description: 'Corrigir acentuação', suggestion: 'amanhã' },
+          {
+            excerpt: 'amanha',
+            description:
+              'Usa-se o til para indicar a nasalização da vogal conforme a norma ortográfica.',
+            suggestion: 'amanhã',
+          },
           {
             excerpt: ' ?',
-            description: 'Remover espaço antes da pontuação',
+            description:
+              'Sinais de pontuação devem ficar colados à palavra anterior, sem espaço antes.',
             suggestion: '?',
           },
         ],
@@ -185,17 +213,32 @@ describe('computeTextDiffHunks', () => {
         expected: [
           {
             excerpt: 'testando',
-            description: 'Corrigir inicial maiúscula',
+            description: 'A primeira palavra da frase deve iniciar com letra maiúscula.',
             suggestion: 'Testando',
           },
-          { excerpt: '  ', description: 'Remover espaço extra', suggestion: ' ' },
-          { excerpt: 'texto', description: 'Adicionar ponto final', suggestion: 'texto.' },
+          {
+            excerpt: '  ',
+            description: 'Entre palavras deve haver apenas um espaço simples.',
+            suggestion: ' ',
+          },
+          {
+            excerpt: 'texto',
+            description: 'Frases declarativas devem ser encerradas com ponto final.',
+            suggestion: 'texto.',
+          },
         ],
       },
       {
         original: 'Eu vi o o gato.',
         corrected: 'Eu vi o gato.',
-        expected: [{ excerpt: 'o ', description: 'Remover trecho redundante', suggestion: '' }],
+        expected: [
+          {
+            excerpt: 'o ',
+            description:
+              'Palavra repetida em sequência sem função enfática; mantenha apenas uma ocorrência.',
+            suggestion: '',
+          },
+        ],
       },
     ];
 
@@ -210,7 +253,43 @@ describe('computeTextDiffHunks', () => {
       ).toEqual(tc.expected);
     }
 
-    expect(describeTextCorrection('o o', 'o')).toBe('Remover palavra repetida');
-    expect(describeTextCorrection(',aqui', ', aqui')).toBe('Adicionar espaço após a pontuação');
+    expect(describeTextCorrection('o o', 'o')).toBe(
+      'Palavra repetida em sequência sem função enfática; mantenha apenas uma ocorrência.'
+    );
+    expect(describeTextCorrection(',aqui', ', aqui')).toBe(
+      'Após sinais de pontuação, deve haver um espaço antes da próxima palavra.'
+    );
+    expect(describeTextCorrection('a', 'à')).toContain('crase');
+    expect(describeTextCorrection('mais', 'mas')).toContain('oposição');
+    expect(describeTextCorrection('mal', 'mau')).toContain('adjetivo');
+    expect(describeTextCorrection('onde', 'aonde')).toContain('movimento');
+    expect(describeTextCorrection('mim', 'eu')).toContain('infinitivo');
+  });
+
+  it('prioriza explicações contextuais retornadas pela IA alinhando âncoras curtas, amplas e expressões multipalavra', () => {
+    const original = 'Aceito mas não concordo com você.';
+    const corrected = 'Aceito, mas não concordo com você.';
+    const customRule =
+      'Deve haver vírgula antes de "mas" porque, neste caso, a conjunção expressa oposição.';
+
+    // Formato amplo: "Aceito mas" -> "Aceito, mas"
+    const spansWide = computeErrorSpansFromDiff(original, corrected, [
+      { original: 'Aceito mas', corrected: 'Aceito, mas', rule: customRule },
+    ]);
+    expect(spansWide[0]?.description).toBe(customRule);
+
+    // Formato ancorado na conjunção seguinte: "mas" -> ", mas"
+    const spansNextWord = computeErrorSpansFromDiff(original, corrected, [
+      { original: 'mas', corrected: ', mas', rule: customRule },
+    ]);
+    expect(spansNextWord[0]?.description).toBe(customRule);
+
+    // Expressão multipalavra compartilhada ("nos vai" -> "nós vamos")
+    const sharedRule =
+      'O pronome "nós" leva acento agudo e exige o verbo na 1ª pessoa do plural ("vamos").';
+    const sharedSpans = computeErrorSpansFromDiff('nos vai sair', 'nós vamos sair', [
+      { original: 'nos vai', corrected: 'nós vamos', rule: sharedRule },
+    ]);
+    expect(sharedSpans.map((s) => s.description)).toEqual([sharedRule, sharedRule]);
   });
 });

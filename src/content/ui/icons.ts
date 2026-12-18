@@ -52,3 +52,13 @@ export function createStateIcon(
   appendPath(svg, 'M8.5 10.5l2 2l3.5-4', doc);
   return svg;
 }
+
+export function createCleanBadgeIcon(doc: Document = document): SVGSVGElement {
+  const svg = doc.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 12 12');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'pt-clean-badge-icon');
+  appendPath(svg, 'M2.5 6.3L4.9 8.7L9.5 3.6', doc, '2');
+  return svg;
+}

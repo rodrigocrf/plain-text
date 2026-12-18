@@ -4,7 +4,11 @@ import type {
   RevisionInput,
   RevisionOutput,
 } from '@/core/ai/ai-provider';
-import { parseStructuredCorrectionJson, validateModelOutput } from '@/core/ai/output-validator';
+import {
+  parseStructuredRevisionPayload,
+  validateCorrectionExplanations,
+  validateModelOutput,
+} from '@/core/ai/output-validator';
 import { buildProofreadMessages } from '@/core/ai/prompt-builder';
 import {
   createRevisionError,
@@ -24,8 +28,8 @@ import { isPlainRecord } from '@/shared/storage-schema';
 export const DEFAULT_GEMINI_MODEL_ID = 'gemini-flash-latest';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GEMINI_TEMPERATURE = 0;
-const MIN_OUTPUT_TOKENS = 256;
-const MAX_OUTPUT_TOKENS = 4096;
+const MIN_OUTPUT_TOKENS = 512;
+const MAX_OUTPUT_TOKENS = 8192;
 const THINKING_ERROR_PATTERN = /thinking/i;
 
 const modelsRejectedThinkingConfig = new Set<string>();
@@ -51,7 +55,7 @@ export function resolveThinkingConfigForModel(modelId: string): GeminiThinkingCo
 }
 
 function computeMaxOutputTokens(inputLength: number): number {
-  const estimated = Math.ceil(inputLength * 1.6) + 128;
+  const estimated = Math.ceil(inputLength * 2.5) + 512;
   return Math.max(MIN_OUTPUT_TOKENS, Math.min(MAX_OUTPUT_TOKENS, estimated));
 }
 
@@ -81,6 +85,42 @@ export interface GeminiProviderOptions {
   readonly maxRetries?: number;
 }
 
+const GEMINI_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    correctedText: {
+      type: 'STRING',
+      description:
+        'Texto integral revisado em português do Brasil com ortografia, acentuação, vírgulas, pontuação, concordância e semântica corrigidas.',
+    },
+    explanations: {
+      type: 'ARRAY',
+      description:
+        'Lista de explicações curtas voltadas à regra gramatical, ortográfica ou de pontuação para cada correção aplicada.',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          original: {
+            type: 'STRING',
+            description: 'Trecho mínimo exato do texto original que contém o erro.',
+          },
+          corrected: {
+            type: 'STRING',
+            description: 'Trecho correspondente após a correção.',
+          },
+          rule: {
+            type: 'STRING',
+            description:
+              'Resumo breve (1 frase) da regra gramatical, ortográfica ou de pontuação que justifica a correção neste contexto.',
+          },
+        },
+        required: ['original', 'corrected', 'rule'],
+      },
+    },
+  },
+  required: ['correctedText', 'explanations'],
+} as const;
+
 function buildGeminiPayload(
   systemInstruction: string,
   userContent: string,
@@ -102,17 +142,7 @@ function buildGeminiPayload(
       maxOutputTokens: computeMaxOutputTokens(inputLength),
       ...(thinkingConfig ? { thinkingConfig } : {}),
       responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'OBJECT',
-        properties: {
-          correctedText: {
-            type: 'STRING',
-            description:
-              'Texto integral revisado em português do Brasil com ortografia, acentuação, vírgulas, pontuação, concordância e semântica corrigidas.',
-          },
-        },
-        required: ['correctedText'],
-      },
+      responseSchema: GEMINI_RESPONSE_SCHEMA,
     },
   });
 }
@@ -318,20 +348,27 @@ export class GeminiProvider implements AIProvider {
       return candidateText;
     }
 
-    const parsedJson = parseStructuredCorrectionJson(candidateText.value);
+    const parsedJson = parseStructuredRevisionPayload(candidateText.value);
     if (!parsedJson.ok) {
       return parsedJson;
     }
 
-    const validated = validateModelOutput(originalText, parsedJson.value, delimiter);
+    const validated = validateModelOutput(originalText, parsedJson.value.correctedText, delimiter);
     if (!validated.ok) {
       return validated;
     }
+
+    const explanations = validateCorrectionExplanations(
+      originalText,
+      parsedJson.value.explanations,
+      delimiter
+    );
 
     return ok({
       correctedText: validated.value,
       providerId: this.id,
       correctionCount: countCorrections(originalText, validated.value),
+      ...(explanations.length > 0 ? { explanations } : {}),
     });
   }
 

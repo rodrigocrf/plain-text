@@ -3,6 +3,7 @@ import { initializeContentScript } from '@/content/index';
 
 export default defineContentScript({
   matches: ['https://*/*'],
+  allFrames: true,
   runAt: 'document_idle',
   world: 'ISOLATED',
   main(ctx) {

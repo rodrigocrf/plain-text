@@ -67,6 +67,10 @@ describe('HunspellChecker e word-scanner (offline pt-BR)', () => {
       'Fernando, analisei sua impressora e o problema são os cartuchos. O colorido vazou muita tinta e molhou os contatos eletrônicos do próprio cartucho e da placa do carro. Por sorte, não fechou curto em nada; além disso, o cartucho preto está ressecado e também deve ser substituído. Caso aprove, os dois cartuchos novos e originais ficam em R$ 208.';
     expect(findLocalWritingIssues(correctMessage, checker)).toEqual([]);
 
+    const serviceOrderMessage =
+      'Troca da placa do motor, troca do cilindro e reset do contador. Prazo de entrega de 5 a 7 dias, pois é necessário encomendar.';
+    expect(findLocalWritingIssues(serviceOrderMessage, checker)).toEqual([]);
+
     const typoMessage = 'Ese e um teste do correto ortograficu, o obijetivu e nao funciuna.';
     const spans = findMisspelledWordSpans(typoMessage, checker);
     const flagged = spans.map((s) => typoMessage.slice(s.start, s.end));
@@ -116,9 +120,9 @@ describe('HunspellChecker e word-scanner (offline pt-BR)', () => {
       'errro',
     ]);
     expect(combined.map((s) => s.description)).toEqual([
-      'Iniciar frase com letra maiúscula',
-      'Remover espaço extra',
-      'Possível erro de ortografia ou acentuação',
+      'A primeira palavra da frase ou após pontuação final deve iniciar com letra maiúscula.',
+      'Entre palavras deve haver apenas um espaço simples.',
+      'Palavra não reconhecida na ortografia oficial do português; verifique a grafia ou acentuação.',
     ]);
     expect(combined[0]?.suggestion).toBe('Casa');
     expect(combined[1]?.suggestion).toBe(' ');
@@ -131,12 +135,41 @@ describe('HunspellChecker e word-scanner (offline pt-BR)', () => {
       accentAndCase.map((s) => [accentAndCaseText.slice(s.start, s.end), s] as const)
     );
     expect(bySlice.get('corrije')?.description).toBe(
-      'Iniciar com letra maiúscula e revisar ortografia'
+      'A frase deve iniciar com letra maiúscula e a grafia da palavra precisa seguir a norma ortográfica.'
     );
     expect(bySlice.get('corrije')?.suggestion).toBeUndefined();
-    expect(bySlice.get('numero')?.description).toBe('Corrigir acentuação');
+    expect(bySlice.get('numero')?.description).toBe(
+      'Todas as palavras proparoxítonas levam acento gráfico na antepenúltima sílaba.'
+    );
     expect(bySlice.get('numero')?.suggestion).toBe('número');
-    expect(bySlice.get('amanha')?.description).toBe('Corrigir acentuação');
+    expect(bySlice.get('amanha')?.description).toBe(
+      'Usa-se o til em "amanhã" para marcar a nasalização da vogal final.'
+    );
     expect(bySlice.get('amanha')?.suggestion).toBe('amanhã');
+  });
+
+  it('explica a regra de oposição na vírgula antes de "mas" e regras específicas offline', () => {
+    const oppositionSample = 'Aceito mas não concordo com você.';
+    const oppositionIssues = findLocalTypographyAndCaseIssues(oppositionSample);
+    expect(oppositionIssues).toHaveLength(1);
+    const first = oppositionIssues[0];
+    expect(first).toBeDefined();
+    expect(oppositionSample.slice(first?.start ?? 0, first?.end ?? 0)).toBe('mas');
+    expect(first?.description).toBe(
+      'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.'
+    );
+
+    const specificRulesSample = 'Houveram problemas e fazem 2 anos sem o conteudo.';
+    const specificIssues = findLocalTypographyAndCaseIssues(specificRulesSample);
+    const descriptions = specificIssues.map((i) => i.description);
+    expect(descriptions).toContain(
+      'O verbo "haver" no sentido de existir é impessoal e permanece sempre no singular ("houve", "havia").'
+    );
+    expect(descriptions).toContain(
+      'O verbo "fazer" indicando tempo decorrido é impessoal e fica sempre no singular ("faz").'
+    );
+    expect(descriptions).toContain(
+      'A vogal "u" tônica em hiato, sozinha na sílaba, leva acento agudo ("conteúdo").'
+    );
   });
 });

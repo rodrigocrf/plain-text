@@ -99,14 +99,24 @@ describe('evaluateFieldEligibility', () => {
 
   it.each([
     'user_password',
+    'userPassword',
     'campo-senha',
+    'senhaUsuario',
     'codigo_otp',
+    'codigoOtp',
     'token_2fa',
     'cvv-cartao',
     'numero_cartao',
     'Informe seu CPF',
     'CNPJ da empresa',
+    'Informe seu RG',
+    'numero_rg',
+    'campoRg',
+    'codigo_pin',
+    'userPin',
     'chave-pix',
+    'chavepix',
+    'pix',
     'api_key_secret',
     'seed_phrase',
     'private_key',
@@ -121,6 +131,40 @@ describe('evaluateFieldEligibility', () => {
     );
     expect(result).toEqual({ allowed: false, reason: 'SENSITIVE_ATTRIBUTE' });
   });
+
+  it.each([
+    'Digite para Sérgio',
+    'Digite para Jorge',
+    'Digite no grupo Recarga',
+    'Digite no grupo Campinas',
+    'Pergunte alguma coisa',
+    'Escreva sua opinião',
+    'Typing a message',
+    'data-target',
+    'data-margin',
+    'data-pinned',
+    'Conte o que passou',
+    'Hotspot Wi-Fi',
+    'Não consigo acreditar',
+    'Densidade de pixel',
+    ':rg:',
+    ':rg0:',
+    '_r_g_',
+    '«rg»',
+  ])(
+    'não bloqueia falso positivo legítimo "%s" em atributos comuns ou React useId',
+    (attrValue) => {
+      const result = evaluateFieldEligibility(
+        buildDescriptor({
+          tagName: 'div',
+          isContentEditable: true,
+          contentEditableAttr: 'true',
+          inspectableAttributes: [attrValue],
+        })
+      );
+      expect(result).toEqual({ allowed: true });
+    }
+  );
 
   it('bloqueia campos desabilitados, readonly, ocultos, opt-out, spellcheck=false, código e canvas', () => {
     expect(evaluateFieldEligibility(buildDescriptor({ disabled: true }))).toEqual({
