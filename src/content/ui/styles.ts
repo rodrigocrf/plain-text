@@ -120,12 +120,39 @@ export const SHADOW_STYLES = `
   padding: 0 3px;
   border-radius: 999px;
   border: 1.5px solid #ffffff;
+  background-color: var(--pt-badge-bg, #dc2626);
+  color: var(--pt-badge-text, #ffffff);
   font-size: 9px;
   font-weight: 700;
-  line-height: 12px;
+  line-height: 11px;
   text-align: center;
   box-sizing: border-box;
   pointer-events: none;
+}
+
+.pt-trigger-badge[data-badge-mode='analyzing'] {
+  background-color: #0f766e;
+  color: #ffffff;
+  letter-spacing: -0.5px;
+  animation: pt-badge-breathe 1.1s ease-in-out infinite;
+}
+
+.pt-trigger-badge[data-badge-mode='partial'] {
+  border-style: dashed;
+}
+
+.pt-trigger-badge[data-badge-mode='partial'][data-ai-degraded='true'] {
+  opacity: 0.92;
+}
+
+@keyframes pt-badge-breathe {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .pt-trigger-badge[hidden] {
@@ -430,6 +457,23 @@ export const SHADOW_STYLES = `
   color: #334155;
   font-size: 12px;
   line-height: 1.35;
+}
+
+.pt-issue-notice {
+  margin: 0;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid #99f6e4;
+  background: #f0fdfa;
+  color: #115e59;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.pt-issue-notice[data-variant='warning'] {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #92400e;
 }
 
 .pt-issue-empty {

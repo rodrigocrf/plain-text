@@ -1,4 +1,4 @@
-const TOKEN_PATTERN = /[\p{L}\p{N}]+|[^\s\p{L}\p{N}]/gu;
+const TOKEN_PATTERN = /[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*|[^\s\p{L}\p{N}]/gu;
 const MAX_LCS_TOKENS = 400;
 
 function tokenize(text: string): string[] {
@@ -30,6 +30,22 @@ function computeLcsLength(a: readonly string[], b: readonly string[]): number {
   return prev[n] ?? 0;
 }
 
+function countLineTokenEdits(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  const origTokens = tokenize(a);
+  const corrTokens = tokenize(b);
+  if (origTokens.length === 0 || corrTokens.length === 0) {
+    return 1;
+  }
+  if (origTokens.length > MAX_LCS_TOKENS || corrTokens.length > MAX_LCS_TOKENS) {
+    return 1;
+  }
+  const lcs = computeLcsLength(origTokens, corrTokens);
+  return Math.max(1, Math.max(origTokens.length - lcs, corrTokens.length - lcs));
+}
+
 function countByLineFallback(original: string, corrected: string): number {
   const origLines = original.split(/\r?\n/);
   const corrLines = corrected.split(/\r?\n/);
@@ -40,7 +56,7 @@ function countByLineFallback(original: string, corrected: string): number {
     const a = origLines[i] ?? '';
     const b = corrLines[i] ?? '';
     if (a !== b) {
-      diffs += 1;
+      diffs += countLineTokenEdits(a, b);
     }
   }
   return Math.max(1, diffs);

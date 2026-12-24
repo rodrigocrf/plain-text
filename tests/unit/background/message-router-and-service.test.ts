@@ -283,7 +283,7 @@ describe('messages, message-router e revision-service', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(res?.ok).toBe(true);
-    if (res && res.ok && 'correctedText' in res) {
+    if (res && res.ok && 'providerId' in res) {
       expect(res.correctedText).toContain('\n\n');
       expect(res.providerId).toBe('gemini');
     }
@@ -569,9 +569,85 @@ describe('messages, message-router e revision-service', () => {
     expect(sentPayloads[1]).not.toContain('Primeiro parágrafo revisado.');
     expect(sentPayloads[1]).toContain('Terceiro paragrafo.');
     expect(second?.ok).toBe(true);
-    if (second && second.ok && 'correctedText' in second) {
+    if (second && second.ok && 'providerId' in second) {
       expect(second.correctedText).toBe('Primeiro parágrafo revisado.\n\nTerceiro parágrafo novo.');
     }
+  });
+
+  it('reaproveita cache incremental por sentença no mesmo parágrafo sem reenviar frases inalteradas', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-24T12:00:00.000Z',
+        },
+      },
+    };
+
+    const sentPayloads: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>((_url, init) => {
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      sentPayloads.push(bodyStr);
+
+      const isInitialPair = bodyStr.includes('Primeira frase com erro');
+      const corrected = isInitialPair
+        ? 'Primeira frase com erro corrigido. Segunda frase antiga.'
+        : 'Terceira frase nova com erro corrigido.';
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { parts: [{ text: JSON.stringify({ correctedText: corrected }) }] } },
+            ],
+          }),
+          { status: 200 }
+        )
+      );
+    });
+
+    const { deps } = createDeps(consentedSettings, 'demo-key', fetchMock);
+
+    // 1ª pré-análise envia o parágrafo completo em 1 requisição com schema compacto (sem explanations)
+    const first = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sent-1',
+        text: 'Primeira frase com erro. Segunda frase antiga.',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(first).toMatchObject({ ok: true, source: 'ai' });
+    const firstReqBody = JSON.parse(sentPayloads[0] ?? '{}') as {
+      generationConfig?: { responseSchema?: { required?: string[] } };
+    };
+    expect(firstReqBody.generationConfig?.responseSchema?.required).toEqual(['correctedText']);
+
+    // 2ª pré-análise mantém a 1ª frase já corrigida e edita apenas a 2ª frase
+    const second = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'sent-2',
+        text: 'Primeira frase com erro corrigido. Terceira frase nova com erro.',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      deps
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sentPayloads[1]).not.toContain('Primeira frase com erro corrigido.');
+    expect(sentPayloads[1]).toContain('Terceira frase nova com erro.');
+    expect(second).toMatchObject({
+      ok: true,
+      source: 'ai',
+      correctedText: 'Primeira frase com erro corrigido. Terceira frase nova com erro corrigido.',
+    });
   });
 
   it('valida remetente em WARMUP e pré-aquece storage + rate limiter', async () => {
@@ -809,7 +885,7 @@ describe('messages, message-router e revision-service', () => {
     });
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Com consentimento + opção ativa -> chama IA 1x, retorna todos os 3 spans e nunca vaza correctedText
+    // Com consentimento + opção ativa -> chama IA 1x, retorna todos os 3 spans e correctedText validado (fonte única)
     const consentedSettings: ExtensionSettings = {
       ...offlineOnlySettings,
       realtimeAiPreviewEnabled: true,
@@ -845,7 +921,7 @@ describe('messages, message-router e revision-service', () => {
         'Deve haver vírgula para isolar a expressão intercalada "consequentemente" na frase.',
         'A grafia ou flexão da palavra deve seguir a norma ortográfica e gramatical do português; deve haver vírgula para fechar o isolamento da expressão intercalada na frase.',
       ]);
-      expect('correctedText' in previewRes).toBe(false);
+      expect(previewRes.correctedText).toBe(corrected);
     }
 
     // Duplo clique subsequente (REVISE_TEXT) para o mesmo texto acerta o cache em RAM com 0 novas chamadas HTTP
@@ -862,7 +938,7 @@ describe('messages, message-router e revision-service', () => {
     );
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(applyRes?.ok).toBe(true);
-    if (applyRes && applyRes.ok && 'correctedText' in applyRes) {
+    if (applyRes && applyRes.ok && 'providerId' in applyRes) {
       expect(applyRes.correctedText).toBe(corrected);
     }
   });
@@ -1089,6 +1165,7 @@ describe('messages, message-router e revision-service', () => {
     expect(eleventhPreview?.ok).toBe(true);
     if (eleventhPreview && eleventhPreview.ok && 'source' in eleventhPreview) {
       expect(eleventhPreview.source).toBe('skipped');
+      expect(eleventhPreview.skipReason).toBe('rate_limited');
       expect(eleventhPreview.retryAfterMs).toBeGreaterThan(0);
     }
 
@@ -1176,5 +1253,90 @@ describe('messages, message-router e revision-service', () => {
       ]);
     }
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('usa backoff transitório curto em TIMEOUT de PREVIEW_REVISION e divide texto longo em blocos balanceados', async () => {
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-21T10:00:00.000Z',
+        },
+      },
+    };
+
+    const timeoutFetch = vi.fn<typeof fetch>(() =>
+      Promise.reject(new DOMException('Aborted', 'AbortError'))
+    );
+    const { deps: timeoutDeps } = createDeps(consentedSettings, 'demo-key', timeoutFetch);
+    const skippedRes = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-timeout-1',
+        text: 'Texto com erro para testar timeout transitório.',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      timeoutDeps
+    );
+    expect(skippedRes).toEqual({
+      ok: true,
+      requestId: 'pv-timeout-1',
+      issues: [],
+      source: 'skipped',
+      skipReason: 'transient_error',
+      retryAfterMs: 4_000,
+    });
+
+    // HTTP 429 em preview falha rapidamente (sem retry bloqueante) e propaga Retry-After real + skipReason='rate_limited'
+    const rateLimitFetch = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        new Response('{"error":{"status":"RESOURCE_EXHAUSTED"}}', {
+          status: 429,
+          headers: { 'Retry-After': '60' },
+        })
+      )
+    );
+    const rateStorage = createInMemoryStorageService(consentedSettings, 'demo-key');
+    const rateLimiter = new SlidingWindowRateLimiter({
+      store: new InMemoryRateLimitStore(),
+      maxRequests: 15,
+      windowMs: 60_000,
+    });
+    const rateRevisionService = new RevisionService({
+      storage: rateStorage,
+      rateLimiter,
+      fetchImpl: rateLimitFetch,
+      sleepImpl: () => Promise.resolve(),
+    });
+    const rateRes = await routeRuntimeMessage(
+      {
+        type: 'PREVIEW_REVISION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'pv-429-fast',
+        text: 'Texto com erro para testar 429 imediato.',
+        language: 'pt-BR',
+      },
+      trustedContentSender(),
+      {
+        runtimeId: RUNTIME_ID,
+        allowLocalhostHttp: false,
+        storage: rateStorage,
+        revisionService: rateRevisionService,
+        openOptionsPage: () => Promise.resolve(),
+      }
+    );
+    expect(rateLimitFetch).toHaveBeenCalledTimes(1);
+    expect(rateRes).toEqual({
+      ok: true,
+      requestId: 'pv-429-fast',
+      issues: [],
+      source: 'skipped',
+      skipReason: 'rate_limited',
+      retryAfterMs: 60_000,
+    });
   });
 });

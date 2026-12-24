@@ -28,6 +28,81 @@ const MARKDOWN_CODE_FENCE_PATTERN = /```/;
 const URL_IN_RULE_PATTERN = /(?:https?:\/\/|www\.)/i;
 const DELIMITER_PREFIX = 'USER_TEXT_';
 
+/**
+ * Verbos transitivos indiretos que, acompanhados de "se" + preposição, formam sujeito indeterminado
+ * e permanecem obrigatoriamente na 3ª pessoa do singular (ex.: "precisa-se de voluntários").
+ */
+const INDETERMINATE_SE_REGRESSION_PAIRS: ReadonlyArray<{
+  readonly singularPattern: RegExp;
+  readonly pluralPattern: RegExp;
+  readonly singularStem: string;
+}> = [
+  {
+    singularPattern: /(?<!\p{L})precisa-se[ \t]+de(?!\p{L})/iu,
+    pluralPattern: /(?<!\p{L})(precisam)(-se[ \t]+de)(?!\p{L})/giu,
+    singularStem: 'precisa',
+  },
+  {
+    singularPattern: /(?<!\p{L})necessita-se[ \t]+de(?!\p{L})/iu,
+    pluralPattern: /(?<!\p{L})(necessitam)(-se[ \t]+de)(?!\p{L})/giu,
+    singularStem: 'necessita',
+  },
+  {
+    singularPattern: /(?<!\p{L})trata-se[ \t]+de(?!\p{L})/iu,
+    pluralPattern: /(?<!\p{L})(tratam)(-se[ \t]+de)(?!\p{L})/giu,
+    singularStem: 'trata',
+  },
+  {
+    singularPattern: /(?<!\p{L})acredita-se[ \t]+em(?!\p{L})/iu,
+    pluralPattern: /(?<!\p{L})(acreditam)(-se[ \t]+em)(?!\p{L})/giu,
+    singularStem: 'acredita',
+  },
+  {
+    singularPattern: /(?<!\p{L})confia-se[ \t]+em(?!\p{L})/iu,
+    pluralPattern: /(?<!\p{L})(confiam)(-se[ \t]+em)(?!\p{L})/giu,
+    singularStem: 'confia',
+  },
+  {
+    singularPattern: /(?<!\p{L})depende-se[ \t]+de(?!\p{L})/iu,
+    pluralPattern: /(?<!\p{L})(dependem)(-se[ \t]+de)(?!\p{L})/giu,
+    singularStem: 'depende',
+  },
+  {
+    singularPattern: /(?<!\p{L})cuida-se[ \t]+de(?!\p{L})/iu,
+    pluralPattern: /(?<!\p{L})(cuidam)(-se[ \t]+de)(?!\p{L})/giu,
+    singularStem: 'cuida',
+  },
+];
+
+function preserveStemCase(source: string, targetLower: string): string {
+  if (source.length === 0) {
+    return targetLower;
+  }
+  if (source === source.toUpperCase() && source !== source.toLowerCase()) {
+    return targetLower.toUpperCase();
+  }
+  const first = source[0] ?? '';
+  if (first === first.toUpperCase() && first !== first.toLowerCase()) {
+    return `${targetLower.charAt(0).toUpperCase()}${targetLower.slice(1)}`;
+  }
+  return targetLower;
+}
+
+export function revertKnownModelRegressions(input: string, output: string): string {
+  let sanitized = output;
+  for (const rule of INDETERMINATE_SE_REGRESSION_PAIRS) {
+    if (!rule.singularPattern.test(input)) {
+      continue;
+    }
+    sanitized = sanitized.replace(
+      rule.pluralPattern,
+      (_full, pluralVerb: string, suffix: string) =>
+        `${preserveStemCase(pluralVerb, rule.singularStem)}${suffix}`
+    );
+  }
+  return sanitized;
+}
+
 export interface StructuredRevisionPayload {
   readonly correctedText: string;
   readonly explanations: readonly CorrectionExplanation[];
@@ -201,5 +276,5 @@ export function validateModelOutput(
     return err(createRevisionError('INVALID_MODEL_OUTPUT', false));
   }
 
-  return ok(rawOutput);
+  return ok(revertKnownModelRegressions(input, rawOutput));
 }

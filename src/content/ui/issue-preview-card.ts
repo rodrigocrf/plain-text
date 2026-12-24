@@ -12,7 +12,7 @@ const FALLBACK_HOVER_HEIGHT_PX = 76;
 const FALLBACK_SUMMARY_WIDTH_PX = 320;
 const FALLBACK_SUMMARY_HEIGHT_PX = 160;
 const MAX_DISPLAY_EXCERPT_CHARS = 48;
-const MAX_VISIBLE_SUMMARY_ITEMS = 30;
+const MAX_VISIBLE_SUMMARY_ITEMS = 50;
 const HOVER_FOOTER_HINT = 'Dê dois cliques no ícone para corrigir';
 
 export type IssueCardMode = 'hover' | 'summary';
@@ -29,11 +29,15 @@ export interface IssueHoverPayload {
   readonly theme: UnderlineTheme;
 }
 
+export type IssueNoticeVariant = 'info' | 'warning';
+
 export interface IssueSummaryPayload {
   readonly items: readonly IssuePreviewItem[];
   readonly isAnalyzing: boolean;
   readonly isClean?: boolean;
   readonly emptyMessage: string;
+  readonly notice?: string;
+  readonly noticeVariant?: IssueNoticeVariant;
   readonly footerHint?: string;
   readonly theme: UnderlineTheme;
 }
@@ -176,6 +180,19 @@ function createSummaryList(
   return list;
 }
 
+function createNoticeNode(
+  text: string,
+  variant: IssueNoticeVariant,
+  doc: Document
+): HTMLParagraphElement {
+  const notice = doc.createElement('p');
+  notice.className = 'pt-issue-notice';
+  notice.setAttribute('data-plain-text-issue-notice', 'true');
+  notice.setAttribute('data-variant', variant);
+  notice.textContent = text;
+  return notice;
+}
+
 function createFooterNode(text: string, doc: Document): HTMLParagraphElement {
   const footer = doc.createElement('p');
   footer.className = 'pt-issue-footer';
@@ -258,6 +275,10 @@ export class IssuePreviewCard {
         this.doc
       ),
     ];
+
+    if (payload.notice) {
+      children.push(createNoticeNode(payload.notice, payload.noticeVariant ?? 'info', this.doc));
+    }
 
     if (payload.items.length > 0) {
       children.push(createSummaryList(payload.items, payload.theme, this.doc));

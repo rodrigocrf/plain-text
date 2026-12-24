@@ -315,6 +315,44 @@ describe('text-applier, undo-manager e concorrência', () => {
     expect(p2.textContent).toBe('Segundo parágrafo.');
   });
 
+  it('preserva linhas em branco (<p><br></p>) do Lexical/WhatsApp Web idênticas ao textarea e ignora <br> sentinela', () => {
+    const lexical = document.createElement('div');
+    lexical.setAttribute('contenteditable', 'true');
+    lexical.setAttribute('data-lexical-editor', 'true');
+
+    // Editor vazio no Lexical (<p><br></p>) deve ser lido como string vazia
+    const emptyP = document.createElement('p');
+    emptyP.appendChild(document.createElement('br'));
+    lexical.appendChild(emptyP);
+    expect(readContentEditableText(lexical)).toBe('');
+
+    // Múltiplos parágrafos separados por <p><br></p> geram exatamente \n\n (idêntico a <textarea>)
+    const p1 = document.createElement('p');
+    const s1 = document.createElement('span');
+    s1.setAttribute('data-lexical-text', 'true');
+    s1.textContent = 'Olá pessoal,';
+    p1.appendChild(s1);
+
+    const blankP = document.createElement('p');
+    blankP.appendChild(document.createElement('br'));
+
+    const p2 = document.createElement('p');
+    const s2 = document.createElement('span');
+    s2.setAttribute('data-lexical-text', 'true');
+    s2.textContent = 'Fazem seis meses.';
+    p2.appendChild(s2);
+    // <br> sentinela no fim de bloco preenchido não deve criar linha extra
+    p2.appendChild(document.createElement('br'));
+
+    lexical.replaceChildren(p1, blankP, p2);
+    expect(readContentEditableText(lexical)).toBe('Olá pessoal,\n\nFazem seis meses.');
+
+    // Mutação apenas de zero-width space (\u200B) não acusa conflito de edição concorrente
+    const snap = captureFieldSnapshot(lexical);
+    s2.textContent = 'Fazem\u200B seis meses.';
+    expect(hasFieldChangedSinceSnapshot(lexical, snap)).toBe(false);
+  });
+
   it('detecta edição concorrente durante revisão assíncrona e recusa sobrescrever o campo', async () => {
     const textarea = document.createElement('textarea');
     textarea.value = 'Nos vai amanha';

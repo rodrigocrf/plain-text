@@ -125,6 +125,51 @@ describe('AIProvider implementations', () => {
     }
   });
 
+  it('GeminiProvider usa schema compacto sem explanations quando includeExplanations=false para menor latência', async () => {
+    const fetchMock = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        createJsonResponse({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ correctedText: 'Nós vamos amanhã.' }) }],
+              },
+            },
+          ],
+        })
+      )
+    );
+
+    const provider = new GeminiProvider({
+      apiKey: 'demo-key-for-unit-test',
+      fetchImpl: fetchMock,
+      sleepImpl: instantSleep,
+    });
+
+    const compactResult = await provider.revise(
+      {
+        text: 'Nos vai amanha',
+        language: 'pt-BR',
+        requestId: 'req-compact',
+        includeExplanations: false,
+      },
+      new AbortController().signal
+    );
+    expect(compactResult.ok).toBe(true);
+    const rawBody = fetchMock.mock.calls[0]?.[1]?.body;
+    const compactBody = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as {
+      generationConfig?: {
+        maxOutputTokens?: number;
+        responseSchema?: { required?: string[]; properties?: Record<string, unknown> };
+      };
+    };
+    expect(compactBody.generationConfig?.responseSchema?.required).toEqual(['correctedText']);
+    expect(compactBody.generationConfig?.responseSchema?.properties).not.toHaveProperty(
+      'explanations'
+    );
+    expect(compactBody.generationConfig?.maxOutputTokens).toBeLessThan(512);
+  });
+
   it('GeminiProvider descobre automaticamente modelo Flash ativo quando o modelo atual retorna 404', async () => {
     const onResolved = vi.fn();
     const fetchMock = vi.fn<typeof fetch>((input) => {

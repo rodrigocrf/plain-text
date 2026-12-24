@@ -5,20 +5,27 @@ import {
   computeErrorSpansFromDiff,
 } from '@/core/text/text-diff-hunks';
 import {
+  mapAnalysisSpansToRaw,
+  normalizeComparableText,
+  prepareTextForAnalysis,
+} from '@/core/text/text-normalization';
+import {
   CORRECTION_HIGHLIGHT_DURATION_MS,
   HOVER_CARD_HIDE_DELAY_MS,
   MAX_TEXT_LENGTH_CHARS,
   PREVIEW_MAX_AUTO_RETRY_DELAY_MS,
+  PREVIEW_TRANSIENT_BACKOFF_MS,
   REALTIME_AI_PREVIEW_DEBOUNCE_MS,
   REALTIME_AI_PREVIEW_FOCUS_DELAY_MS,
   REALTIME_AI_PREVIEW_MIN_CHARS,
   REALTIME_AI_PREVIEW_SENTENCE_END_DEBOUNCE_MS,
   REALTIME_SPELLCHECK_DEBOUNCE_MS,
+  SUMMARY_CARD_KEEPALIVE_INTERVAL_MS,
   WARMUP_THROTTLE_MS,
   type ColorVisionProfile,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
-import type { SpellcheckWordSpan } from '@/shared/messages';
+import type { PreviewSkipReason, SpellcheckWordSpan } from '@/shared/messages';
 import { STORAGE_KEYS } from '@/shared/storage-schema';
 import {
   detectEligibleField,
@@ -43,17 +50,27 @@ import {
   type AiPreviewResult,
   type RevisionSuccessData,
 } from '@/content/revision-client';
-import { applyFieldReplacement, normalizeComparableText } from '@/content/text-applier';
+import { applyFieldReplacement } from '@/content/text-applier';
 import { UndoManager } from '@/content/undo-manager';
-import { IssuePreviewCard, type IssuePreviewItem } from '@/content/ui/issue-preview-card';
+import {
+  IssuePreviewCard,
+  type IssueNoticeVariant,
+  type IssuePreviewItem,
+} from '@/content/ui/issue-preview-card';
 import { ShadowHost } from '@/content/ui/shadow-host';
 import { StatusPopover } from '@/content/ui/status-popover';
 import { OnboardingTooltip } from '@/content/ui/tooltip';
-import { computeTriggerCoords, TriggerButton } from '@/content/ui/trigger-button';
+import {
+  computeTriggerCoords,
+  TriggerButton,
+  type BadgeDisplayMode,
+} from '@/content/ui/trigger-button';
 import { UnderlineOverlay } from '@/content/ui/underline-overlay';
 
 const ONBOARDING_STORAGE_KEY = 'hasSeenOnboardingTooltip';
 const SENTENCE_END_PATTERN = /[.!?…]\s*$/;
+const MAX_AI_PREVIEW_AUTO_RETRIES_PER_VERSION = 2;
+const MAX_FIELD_AI_CACHE_ENTRIES = 4;
 const DEFAULT_ISSUE_DESCRIPTION =
   'Este trecho pode divergir das regras de ortografia, pontuação ou concordância do português.';
 const FNV1A_OFFSET_A = 0x811c9dc5;
@@ -63,8 +80,14 @@ const FNV1A_PRIME = 0x01000193;
 interface CachedFieldAiPreview {
   readonly textFingerprint: string;
   readonly issues: readonly SpellcheckWordSpan[];
+  readonly correctedText?: string;
   readonly verifiedClean: boolean;
 }
+
+type CachedCorrectionResolver = (
+  field: EditableFieldElement,
+  analysisText: string
+) => string | null;
 
 function computeTextFingerprint(text: string): string {
   let hashA = FNV1A_OFFSET_A;
@@ -226,8 +249,16 @@ function buildAppliedRevisionOutcome(
   fallbackCorrectionCount: number,
   wasPartialSelection: boolean
 ): RevisionOutcome {
-  const errorSpansBeforeApply = computeErrorSpansFromDiff(originalFullText, appliedFullText);
-  const correctedSpans = computeCorrectedSpansFromDiff(originalFullText, appliedFullText);
+  const normalizedOriginal = normalizeComparableText(originalFullText);
+  const preparedApplied = prepareTextForAnalysis(appliedFullText);
+  const errorSpansBeforeApply = computeErrorSpansFromDiff(
+    normalizedOriginal,
+    preparedApplied.analysisText
+  );
+  const correctedSpans = mapAnalysisSpansToRaw(
+    preparedApplied,
+    computeCorrectedSpansFromDiff(normalizedOriginal, preparedApplied.analysisText)
+  );
   const resolvedCount =
     errorSpansBeforeApply.length > 0 ? errorSpansBeforeApply.length : fallbackCorrectionCount;
   return {
@@ -240,26 +271,85 @@ function buildAppliedRevisionOutcome(
   };
 }
 
+async function resolveTargetCorrection(
+  field: EditableFieldElement,
+  analysisText: string,
+  hasSelection: boolean,
+  revisionFetcher: TextRevisionFetcher,
+  resolveCachedCorrection?: CachedCorrectionResolver
+): Promise<
+  Result<{ readonly correctedText: string; readonly fallbackCount: number }, RevisionError>
+> {
+  if (!hasSelection) {
+    const cachedCorrected = resolveCachedCorrection?.(field, analysisText) ?? null;
+    if (cachedCorrected !== null) {
+      return { ok: true, value: { correctedText: cachedCorrected, fallbackCount: 0 } };
+    }
+  }
+  const response = await revisionFetcher(analysisText);
+  if (!response.ok) {
+    return response;
+  }
+  return {
+    ok: true,
+    value: {
+      correctedText: response.value.correctedText,
+      fallbackCount: response.value.correctionCount,
+    },
+  };
+}
+
+async function applyResolvedRevision(
+  field: EditableFieldElement,
+  snapshot: ReturnType<typeof captureFieldSnapshot>,
+  correctedText: string,
+  fallbackCount: number,
+  undoManager: UndoManager,
+  withApplyGuard: <T>(fn: () => Promise<T>) => Promise<T>
+): Promise<RevisionOutcome | RevisionFailure> {
+  undoManager.captureBeforeApply(field, snapshot);
+  const applied = await withApplyGuard(() => applyFieldReplacement(field, snapshot, correctedText));
+  if (!applied.ok) {
+    undoManager.clear(field);
+    return { ok: false, error: applied.error };
+  }
+  const appliedFullText = captureFieldSnapshot(field).fullText;
+  return buildAppliedRevisionOutcome(
+    snapshot.fullText,
+    appliedFullText,
+    fallbackCount,
+    snapshot.hasSelection
+  );
+}
+
 async function runDefaultRevisionFlow(
   field: EditableFieldElement,
   undoManager: UndoManager,
   revisionFetcher: TextRevisionFetcher,
-  withApplyGuard: <T>(fn: () => Promise<T>) => Promise<T>
+  withApplyGuard: <T>(fn: () => Promise<T>) => Promise<T>,
+  resolveCachedCorrection?: CachedCorrectionResolver
 ): Promise<RevisionOutcome | RevisionFailure> {
   const snapshot = captureFieldSnapshot(field);
-  const precheck = validateRevisionTargetText(snapshot.targetText);
+  const preparedTarget = prepareTextForAnalysis(snapshot.targetText);
+  const precheck = validateRevisionTargetText(preparedTarget.analysisText);
   if (precheck) {
     return precheck;
   }
 
-  const response = await revisionFetcher(snapshot.targetText);
-  if (!response.ok) {
-    return { ok: false, error: response.error };
+  const resolved = await resolveTargetCorrection(
+    field,
+    preparedTarget.analysisText,
+    snapshot.hasSelection,
+    revisionFetcher,
+    resolveCachedCorrection
+  );
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error };
   }
   if (hasFieldChangedSinceSnapshot(field, snapshot)) {
     return { ok: false, error: createRevisionError('CONCURRENT_EDIT_CONFLICT', false) };
   }
-  if (response.value.correctedText === snapshot.targetText) {
+  if (normalizeComparableText(resolved.value.correctedText) === preparedTarget.analysisText) {
     return {
       ok: true,
       correctionCount: 0,
@@ -269,20 +359,13 @@ async function runDefaultRevisionFlow(
     };
   }
 
-  undoManager.captureBeforeApply(field, snapshot);
-  const applied = await withApplyGuard(() =>
-    applyFieldReplacement(field, snapshot, response.value.correctedText)
-  );
-  if (!applied.ok) {
-    undoManager.clear(field);
-    return { ok: false, error: applied.error };
-  }
-  const appliedFullText = captureFieldSnapshot(field).fullText;
-  return buildAppliedRevisionOutcome(
-    snapshot.fullText,
-    appliedFullText,
-    response.value.correctionCount,
-    snapshot.hasSelection
+  return applyResolvedRevision(
+    field,
+    snapshot,
+    resolved.value.correctedText,
+    resolved.value.fallbackCount,
+    undoManager,
+    withApplyGuard
   );
 }
 
@@ -384,7 +467,10 @@ class FieldUiController {
   private readonly allowLocalhostHttp: boolean;
   private readonly onboardingStorage: OnboardingStorage;
   private readonly undoManager = new UndoManager();
-  private readonly fieldAiCache = new WeakMap<EditableFieldElement, CachedFieldAiPreview>();
+  private readonly fieldAiCache = new WeakMap<
+    EditableFieldElement,
+    Map<string, CachedFieldAiPreview>
+  >();
   private readonly spellcheckFetcher: SpellcheckFetcher;
   private readonly aiPreviewFetcher: AiPreviewFetcher;
   private readonly warmupRequester: WarmupRequester;
@@ -417,12 +503,15 @@ class FieldUiController {
   private fieldContentVersion = 0;
   private spellcheckedContentVersion = -1;
   private aiPreviewedContentVersion = -1;
-  private aiPreviewRetriedVersion = -1;
+  private aiPreviewRetryCountForVersion = 0;
+  private lastPreviewBackoffWasTransient = false;
+  private aiPreviewSkipReason: PreviewSkipReason | null = null;
   private highlightContentVersion = -1;
   private rafId: number | null = null;
   private deferredFocusRafId: number | null = null;
   private spellcheckTimer: ReturnType<typeof setTimeout> | null = null;
   private aiPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  private summaryKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private spellcheckSeq = 0;
   private aiPreviewSeq = 0;
   private aiPreviewBackoffUntilMs = 0;
@@ -537,7 +626,13 @@ class FieldUiController {
     }
     const fetcher = options.revisionFetcher ?? requestTextRevision;
     return (field) =>
-      runDefaultRevisionFlow(field, this.undoManager, fetcher, (fn) => this.runWithApplyGuard(fn));
+      runDefaultRevisionFlow(
+        field,
+        this.undoManager,
+        fetcher,
+        (fn) => this.runWithApplyGuard(fn),
+        (targetField, analysisText) => this.resolveCachedCorrectedText(targetField, analysisText)
+      );
   }
 
   private resolveUndoHandler(options: ContentScriptOptions): (field: EditableFieldElement) => void {
@@ -551,10 +646,15 @@ class FieldUiController {
           this.lastObservedFieldText = readNormalizedFieldText(field);
           this.lastAiPreviewedText = '';
           this.aiPreviewedContentVersion = -1;
-          this.aiPreviewRetriedVersion = -1;
+          this.aiPreviewRetryCountForVersion = 0;
+          this.lastPreviewBackoffWasTransient = false;
+          this.aiPreviewSkipReason = null;
           this.triggerButton.setVerifiedClean(false);
           this.clearCorrectionHighlights();
           this.schedulePositionUpdate();
+          if (this.tryRestoreCachedAiPreview(field)) {
+            return;
+          }
           this.scheduleSpellcheck(field, 0);
           // Texto original restaurado costuma estar no cache em RAM do Service Worker (<1 ms)
           this.scheduleAiPreview(field, 0);
@@ -656,7 +756,9 @@ class FieldUiController {
     }
     if (STORAGE_KEYS.geminiApiKey in changes) {
       this.aiPreviewBackoffUntilMs = 0;
-      this.aiPreviewRetriedVersion = -1;
+      this.aiPreviewRetryCountForVersion = 0;
+      this.lastPreviewBackoffWasTransient = false;
+      this.aiPreviewSkipReason = null;
     }
     if (
       STORAGE_KEYS.settings in changes ||
@@ -742,21 +844,63 @@ class FieldUiController {
     this.syncAiPreviewPreferenceChange(prevCanAi, activeField);
   }
 
+  private getFieldAiCacheEntry(
+    field: EditableFieldElement,
+    analysisText: string
+  ): CachedFieldAiPreview | null {
+    const bucket = this.fieldAiCache.get(field);
+    if (!bucket) {
+      return null;
+    }
+    const fingerprint = computeTextFingerprint(analysisText);
+    const entry = bucket.get(fingerprint);
+    if (!entry) {
+      return null;
+    }
+    bucket.delete(fingerprint);
+    bucket.set(fingerprint, entry);
+    return entry;
+  }
+
+  private storeFieldAiCacheEntry(field: EditableFieldElement, entry: CachedFieldAiPreview): void {
+    let bucket = this.fieldAiCache.get(field);
+    if (!bucket) {
+      bucket = new Map<string, CachedFieldAiPreview>();
+      this.fieldAiCache.set(field, bucket);
+    }
+    if (bucket.has(entry.textFingerprint)) {
+      bucket.delete(entry.textFingerprint);
+    } else if (bucket.size >= MAX_FIELD_AI_CACHE_ENTRIES) {
+      const oldestKey = bucket.keys().next().value;
+      if (oldestKey !== undefined) {
+        bucket.delete(oldestKey);
+      }
+    }
+    bucket.set(entry.textFingerprint, entry);
+  }
+
+  private resolveCachedCorrectedText(
+    field: EditableFieldElement,
+    analysisText: string
+  ): string | null {
+    const cached = this.getFieldAiCacheEntry(field, analysisText);
+    return cached?.correctedText ?? null;
+  }
+
   private tryRestoreCachedCleanStatus(field: EditableFieldElement): boolean {
-    const cached = this.fieldAiCache.get(field);
+    const rawText = captureFieldSnapshot(field).fullText;
+    const prepared = prepareTextForAnalysis(rawText);
+    if (prepared.analysisText.trim().length === 0) {
+      return false;
+    }
+    const cached = this.getFieldAiCacheEntry(field, prepared.analysisText);
     if (!cached || !cached.verifiedClean || cached.issues.length > 0) {
       return false;
     }
-    const currentText = captureFieldSnapshot(field).fullText;
-    if (
-      currentText.trim().length === 0 ||
-      cached.textFingerprint !== computeTextFingerprint(currentText)
-    ) {
-      return false;
-    }
-    this.lastAiPreviewedText = currentText;
+    this.lastAiPreviewedText = prepared.analysisText;
     this.aiPreviewedContentVersion = this.fieldContentVersion;
-    this.applyDetectedIssues(field, currentText, this.fieldContentVersion, [], true);
+    this.aiPreviewSkipReason = null;
+    this.applyDetectedIssues(field, rawText, this.fieldContentVersion, [], true);
     return true;
   }
 
@@ -764,21 +908,21 @@ class FieldUiController {
     if (!this.canRunAiPreview()) {
       return false;
     }
-    const cached = this.fieldAiCache.get(field);
+    const rawText = captureFieldSnapshot(field).fullText;
+    const prepared = prepareTextForAnalysis(rawText);
+    const cached = this.getFieldAiCacheEntry(field, prepared.analysisText);
     if (!cached) {
       return false;
     }
-    const currentText = captureFieldSnapshot(field).fullText;
-    if (cached.textFingerprint !== computeTextFingerprint(currentText)) {
-      return false;
-    }
-    this.lastAiPreviewedText = currentText;
+    const mappedIssues = mapAnalysisSpansToRaw(prepared, cached.issues);
+    this.lastAiPreviewedText = prepared.analysisText;
     this.aiPreviewedContentVersion = this.fieldContentVersion;
+    this.aiPreviewSkipReason = null;
     this.applyDetectedIssues(
       field,
-      currentText,
+      rawText,
       this.fieldContentVersion,
-      cached.issues,
+      mappedIssues,
       cached.verifiedClean
     );
     return true;
@@ -804,6 +948,7 @@ class FieldUiController {
     }
     this.renderActiveUnderlines(field);
     this.triggerButton.setIssueCount(this.currentIssues.length, this.underlineOverlay.getTheme());
+    this.syncTriggerBadgeMode();
     this.refreshOpenIssueCard(field);
   }
 
@@ -820,7 +965,9 @@ class FieldUiController {
   ): void {
     this.fieldContentVersion += 1;
     this.aiPreviewedContentVersion = -1;
-    this.aiPreviewRetriedVersion = -1;
+    this.aiPreviewRetryCountForVersion = 0;
+    this.lastPreviewBackoffWasTransient = false;
+    this.aiPreviewSkipReason = null;
     this.lastAiPreviewedText = '';
     this.triggerButton.setVerifiedClean(false);
     const state = this.triggerButton.getState();
@@ -1078,9 +1225,12 @@ class FieldUiController {
     this.aiPreviewSeq += 1;
     this.isAiPreviewInFlight = false;
     this.aiPreviewedContentVersion = -1;
-    this.aiPreviewRetriedVersion = -1;
+    this.aiPreviewRetryCountForVersion = 0;
+    this.lastPreviewBackoffWasTransient = false;
+    this.aiPreviewSkipReason = null;
     this.lastAiPreviewedText = '';
     this.triggerButton.setAnalyzing(false);
+    this.syncTriggerBadgeMode();
   }
 
   private clearSpellcheckState(): void {
@@ -1090,7 +1240,9 @@ class FieldUiController {
     this.isAiPreviewInFlight = false;
     this.spellcheckedContentVersion = -1;
     this.aiPreviewedContentVersion = -1;
-    this.aiPreviewRetriedVersion = -1;
+    this.aiPreviewRetryCountForVersion = 0;
+    this.lastPreviewBackoffWasTransient = false;
+    this.aiPreviewSkipReason = null;
     this.lastSpellcheckedText = '';
     this.lastAiPreviewedText = '';
     this.currentIssues = [];
@@ -1098,6 +1250,7 @@ class FieldUiController {
     this.underlineOverlay.clear();
     this.triggerButton.setVerifiedClean(false);
     this.triggerButton.setIssueCount(0, this.underlineOverlay.getTheme());
+    this.triggerButton.setBadgeMode('final', false);
     this.hideIssueCard();
   }
 
@@ -1211,6 +1364,44 @@ class FieldUiController {
     return backoffRemainingMs > 0 ? Math.max(delayMs, backoffRemainingMs + 50) : delayMs;
   }
 
+  private isObservedTextEligibleForAiPreview(): boolean {
+    const trimmedLen = this.lastObservedFieldText.trim().length;
+    if (
+      trimmedLen < REALTIME_AI_PREVIEW_MIN_CHARS ||
+      this.lastObservedFieldText.length > MAX_TEXT_LENGTH_CHARS
+    ) {
+      return false;
+    }
+    return detectSensitiveContent(this.lastObservedFieldText).safe;
+  }
+
+  private resolveTriggerBadgeState(): {
+    readonly mode: BadgeDisplayMode;
+    readonly degraded: boolean;
+  } {
+    if (!this.canRunAiPreview() || this.aiPreviewedContentVersion === this.fieldContentVersion) {
+      return { mode: 'final', degraded: false };
+    }
+    if (!this.isObservedTextEligibleForAiPreview()) {
+      return { mode: 'final', degraded: false };
+    }
+    if (this.isAiPreviewPendingOrInFlight()) {
+      return {
+        mode: this.currentIssues.length > 0 ? 'partial' : 'analyzing',
+        degraded: false,
+      };
+    }
+    if (this.aiPreviewSkipReason !== null) {
+      return { mode: 'partial', degraded: true };
+    }
+    return { mode: 'final', degraded: false };
+  }
+
+  private syncTriggerBadgeMode(): void {
+    const next = this.resolveTriggerBadgeState();
+    this.triggerButton.setBadgeMode(next.mode, next.degraded);
+  }
+
   private scheduleAiPreview(field: EditableFieldElement, delayMs: number): void {
     if (this.aiPreviewTimer !== null) {
       clearTimeout(this.aiPreviewTimer);
@@ -1220,10 +1411,12 @@ class FieldUiController {
     this.isAiPreviewInFlight = false;
     this.triggerButton.setAnalyzing(false);
     if (!this.canRunAiPreview()) {
+      this.syncTriggerBadgeMode();
       return;
     }
     const effectiveDelayMs = this.resolveEffectiveAiPreviewDelay(delayMs);
     if (effectiveDelayMs === null) {
+      this.syncTriggerBadgeMode();
       return;
     }
     const seq = this.aiPreviewSeq;
@@ -1236,16 +1429,17 @@ class FieldUiController {
       return;
     }
     this.aiPreviewTimer = setTimeout(run, effectiveDelayMs);
+    this.syncTriggerBadgeMode();
   }
 
   private isTextSnapshotStillValid(
     field: EditableFieldElement,
     expectedVersion: number,
-    expectedText: string
+    expectedNormalizedText: string
   ): boolean {
     return (
       this.fieldContentVersion === expectedVersion &&
-      captureFieldSnapshot(field).fullText === expectedText
+      readNormalizedFieldText(field) === expectedNormalizedText
     );
   }
 
@@ -1276,40 +1470,47 @@ class FieldUiController {
       return;
     }
     const startedVersion = this.fieldContentVersion;
-    const text = captureFieldSnapshot(field).fullText;
-    if (!this.isEligibleForOfflineSpellcheck(text)) {
-      this.clearSpellcheckIssuesForText(text, startedVersion);
+    const rawText = captureFieldSnapshot(field).fullText;
+    const prepared = prepareTextForAnalysis(rawText);
+    if (!this.isEligibleForOfflineSpellcheck(prepared.analysisText)) {
+      this.clearSpellcheckIssuesForText(rawText, startedVersion);
       return;
     }
 
-    const issues = await this.spellcheckFetcher(text);
+    const issues = await this.spellcheckFetcher(prepared.analysisText);
     if (
       seq !== this.spellcheckSeq ||
       !this.isStillActiveField(field) ||
       this.aiPreviewedContentVersion === startedVersion ||
-      !this.isTextSnapshotStillValid(field, startedVersion, text)
+      !this.isTextSnapshotStillValid(field, startedVersion, prepared.analysisText)
     ) {
       return;
     }
 
-    this.applyDetectedIssues(field, text, startedVersion, issues);
+    const currentRaw = captureFieldSnapshot(field).fullText;
+    const currentPrepared = prepareTextForAnalysis(currentRaw);
+    const mappedIssues = mapAnalysisSpansToRaw(currentPrepared, issues);
+    this.applyDetectedIssues(field, currentRaw, startedVersion, mappedIssues);
   }
 
-  private isEligibleForAiPreviewText(text: string): boolean {
-    if (text.trim().length < REALTIME_AI_PREVIEW_MIN_CHARS) {
+  private isEligibleForAiPreviewText(normalizedText: string): boolean {
+    if (normalizedText.trim().length < REALTIME_AI_PREVIEW_MIN_CHARS) {
       return false;
     }
-    if (text.length > MAX_TEXT_LENGTH_CHARS || text === this.lastAiPreviewedText) {
+    if (
+      normalizedText.length > MAX_TEXT_LENGTH_CHARS ||
+      normalizedText === this.lastAiPreviewedText
+    ) {
       return false;
     }
-    return detectSensitiveContent(text).safe;
+    return detectSensitiveContent(normalizedText).safe;
   }
 
   private canStartAiPreviewNow(field: EditableFieldElement): boolean {
     return (
       this.isStillActiveField(field) &&
       this.canRunAiPreview() &&
-      this.triggerButton.getState() !== 'loading' &&
+      this.triggerButton.getState() === 'idle' &&
       Date.now() >= this.aiPreviewBackoffUntilMs
     );
   }
@@ -1317,71 +1518,130 @@ class FieldUiController {
   private recordPreviewBackoff(retryAfterMs: number | undefined): void {
     if (retryAfterMs !== undefined && retryAfterMs > 0) {
       this.aiPreviewBackoffUntilMs = Date.now() + retryAfterMs;
+      this.lastPreviewBackoffWasTransient = retryAfterMs <= PREVIEW_TRANSIENT_BACKOFF_MS;
     }
+  }
+
+  private resolveEffectiveSkipReason(
+    skipReason: PreviewSkipReason | undefined,
+    retryAfterMs: number | undefined
+  ): PreviewSkipReason | null {
+    if (skipReason !== undefined) {
+      return skipReason;
+    }
+    if (retryAfterMs === undefined || retryAfterMs <= 0) {
+      return null;
+    }
+    return retryAfterMs > PREVIEW_TRANSIENT_BACKOFF_MS ? 'rate_limited' : 'transient_error';
   }
 
   private handleSkippedAiPreview(
     field: EditableFieldElement,
     startedVersion: number,
-    text: string,
+    normalizedText: string,
+    skipReason: PreviewSkipReason | undefined,
     retryAfterMs: number | undefined
   ): void {
+    this.aiPreviewSkipReason = this.resolveEffectiveSkipReason(skipReason, retryAfterMs);
     this.recordPreviewBackoff(retryAfterMs);
     if (
       retryAfterMs === undefined ||
       retryAfterMs <= 0 ||
       retryAfterMs > PREVIEW_MAX_AUTO_RETRY_DELAY_MS ||
-      this.aiPreviewRetriedVersion === startedVersion
+      this.aiPreviewRetryCountForVersion >= MAX_AI_PREVIEW_AUTO_RETRIES_PER_VERSION
     ) {
+      this.syncTriggerBadgeMode();
       return;
     }
-    if (!this.isTextSnapshotStillValid(field, startedVersion, text)) {
+    if (!this.isTextSnapshotStillValid(field, startedVersion, normalizedText)) {
+      this.syncTriggerBadgeMode();
       return;
     }
-    this.aiPreviewRetriedVersion = startedVersion;
+    this.aiPreviewRetryCountForVersion += 1;
     this.scheduleAiPreview(field, retryAfterMs + 50);
   }
 
-  private async executeAiPreview(field: EditableFieldElement, seq: number): Promise<void> {
-    if (!this.canStartAiPreviewNow(field)) {
-      return;
-    }
+  private commitAiPreviewResult(
+    field: EditableFieldElement,
+    startedVersion: number,
+    analysisText: string,
+    issues: readonly SpellcheckWordSpan[],
+    correctedText?: string
+  ): void {
+    const currentRaw = captureFieldSnapshot(field).fullText;
+    const currentPrepared = prepareTextForAnalysis(currentRaw);
+    const mappedIssues = mapAnalysisSpansToRaw(currentPrepared, issues);
+    this.lastAiPreviewedText = analysisText;
+    this.aiPreviewedContentVersion = startedVersion;
+    this.aiPreviewRetryCountForVersion = 0;
+    this.lastPreviewBackoffWasTransient = false;
+    this.aiPreviewSkipReason = null;
+    const verifiedClean = issues.length === 0 && analysisText.trim().length > 0;
+    this.storeFieldAiCacheEntry(field, {
+      textFingerprint: computeTextFingerprint(analysisText),
+      issues,
+      ...(correctedText !== undefined ? { correctedText } : {}),
+      verifiedClean,
+    });
+    this.applyDetectedIssues(field, currentRaw, startedVersion, mappedIssues, verifiedClean);
+  }
 
-    const startedVersion = this.fieldContentVersion;
-    const text = captureFieldSnapshot(field).fullText;
-    if (!this.isEligibleForAiPreviewText(text)) {
-      return;
-    }
-
-    this.isAiPreviewInFlight = true;
-    this.triggerButton.setAnalyzing(true);
-    const result = await this.aiPreviewFetcher(text);
-    if (seq !== this.aiPreviewSeq || !this.isStillActiveField(field)) {
-      return;
-    }
-    this.isAiPreviewInFlight = false;
-    this.triggerButton.setAnalyzing(false);
-
+  private applyAiPreviewResponse(
+    field: EditableFieldElement,
+    startedVersion: number,
+    analysisText: string,
+    result: AiPreviewResult
+  ): void {
     if (result.source !== 'ai') {
-      this.handleSkippedAiPreview(field, startedVersion, text, result.retryAfterMs);
+      this.handleSkippedAiPreview(
+        field,
+        startedVersion,
+        analysisText,
+        result.skipReason,
+        result.retryAfterMs
+      );
       if (this.issueCard.getMode() === 'summary') {
         this.renderSummaryCard(field);
       }
       return;
     }
-    if (!this.isTextSnapshotStillValid(field, startedVersion, text)) {
+    if (!this.isTextSnapshotStillValid(field, startedVersion, analysisText)) {
+      this.syncTriggerBadgeMode();
+      return;
+    }
+    this.commitAiPreviewResult(
+      field,
+      startedVersion,
+      analysisText,
+      result.issues,
+      result.correctedText
+    );
+  }
+
+  private async executeAiPreview(field: EditableFieldElement, seq: number): Promise<void> {
+    if (!this.canStartAiPreviewNow(field)) {
+      this.syncTriggerBadgeMode();
       return;
     }
 
-    this.lastAiPreviewedText = text;
-    this.aiPreviewedContentVersion = startedVersion;
-    const verifiedClean = result.issues.length === 0 && text.trim().length > 0;
-    this.fieldAiCache.set(field, {
-      textFingerprint: computeTextFingerprint(text),
-      issues: result.issues,
-      verifiedClean,
-    });
-    this.applyDetectedIssues(field, text, startedVersion, result.issues, verifiedClean);
+    const startedVersion = this.fieldContentVersion;
+    const prepared = prepareTextForAnalysis(captureFieldSnapshot(field).fullText);
+    if (!this.isEligibleForAiPreviewText(prepared.analysisText)) {
+      this.syncTriggerBadgeMode();
+      return;
+    }
+
+    this.isAiPreviewInFlight = true;
+    this.aiPreviewSkipReason = null;
+    this.triggerButton.setAnalyzing(true);
+    this.syncTriggerBadgeMode();
+    const result = await this.aiPreviewFetcher(prepared.analysisText);
+    if (seq !== this.aiPreviewSeq || !this.isStillActiveField(field)) {
+      return;
+    }
+    this.isAiPreviewInFlight = false;
+    this.triggerButton.setAnalyzing(false);
+    this.applyAiPreviewResponse(field, startedVersion, prepared.analysisText, result);
   }
 
   private isSameDetectedIssuesState(
@@ -1410,6 +1670,7 @@ class FieldUiController {
     this.lastSpellcheckedText = text;
     this.spellcheckedContentVersion = version;
     if (unchanged) {
+      this.syncTriggerBadgeMode();
       if (this.issueCard.getMode() === 'summary') {
         this.renderSummaryCard(field);
       }
@@ -1422,6 +1683,7 @@ class FieldUiController {
     this.renderActiveUnderlines(field);
     this.triggerButton.setIssueCount(issues.length, this.underlineOverlay.getTheme());
     this.triggerButton.setVerifiedClean(nextClean);
+    this.syncTriggerBadgeMode();
     this.refreshOpenIssueCard(field);
   }
 
@@ -1513,7 +1775,29 @@ class FieldUiController {
     }, HOVER_CARD_HIDE_DELAY_MS);
   }
 
+  private stopSummaryKeepalive(): void {
+    if (this.summaryKeepaliveTimer !== null) {
+      clearInterval(this.summaryKeepaliveTimer);
+      this.summaryKeepaliveTimer = null;
+    }
+  }
+
+  private startSummaryKeepalive(): void {
+    if (this.summaryKeepaliveTimer !== null) {
+      return;
+    }
+    this.summaryKeepaliveTimer = setInterval(() => {
+      if (this.issueCard.getMode() !== 'summary' || !this.activeField?.isConnected) {
+        this.stopSummaryKeepalive();
+        return;
+      }
+      this.lastWarmupAtMs = Date.now();
+      void this.warmupRequester();
+    }, SUMMARY_CARD_KEEPALIVE_INTERVAL_MS);
+  }
+
   private hideIssueCard(): void {
+    this.stopSummaryKeepalive();
     this.clearHoverHideTimer();
     this.isPointerOverIssueCard = false;
     const wasSummary = this.issueCard.getMode() === 'summary';
@@ -1636,11 +1920,15 @@ class FieldUiController {
     }
   };
 
+  private isAiPreviewPendingOrInFlight(): boolean {
+    return this.isAiPreviewInFlight || this.aiPreviewTimer !== null;
+  }
+
   private resolveSummaryEmptyMessage(fieldText: string): string {
     if (fieldText.trim().length === 0) {
       return 'Digite um texto para visualizar o que será corrigido.';
     }
-    if (this.isAiPreviewInFlight) {
+    if (this.isAiPreviewPendingOrInFlight()) {
       return 'Analisando texto para identificar o que será corrigido...';
     }
     if (this.triggerButton.isVerifiedClean()) {
@@ -1653,6 +1941,40 @@ class FieldUiController {
       return 'Nenhum erro encontrado neste texto.';
     }
     return 'Nenhum erro local encontrado. Dê dois cliques no ícone para revisão completa.';
+  }
+
+  private resolveSummaryNotice(
+    itemCount: number,
+    isAnalyzing: boolean
+  ): { readonly text: string; readonly variant: IssueNoticeVariant } | null {
+    if (!this.canRunAiPreview() || this.aiPreviewedContentVersion === this.fieldContentVersion) {
+      return null;
+    }
+    if (this.aiPreviewSkipReason === 'rate_limited' && !isAnalyzing) {
+      return {
+        text: 'Pré-análise por IA em pausa temporária (limite de requisições). Exibindo apenas verificações locais — dê dois cliques para revisão completa.',
+        variant: 'warning',
+      };
+    }
+    if (this.aiPreviewSkipReason === 'transient_error' && !isAnalyzing) {
+      return {
+        text: 'Pré-análise por IA indisponível temporariamente. Exibindo apenas verificações locais — clique novamente ou dê dois cliques para revisão completa.',
+        variant: 'warning',
+      };
+    }
+    if (this.aiPreviewSkipReason === 'unavailable') {
+      return {
+        text: 'Pré-análise por IA indisponível no momento. Verifique sua chave de API ou modelo nas configurações.',
+        variant: 'warning',
+      };
+    }
+    if (isAnalyzing && itemCount > 0) {
+      return {
+        text: 'Pré-análise por IA em andamento — outros ajustes de pontuação, crase ou concordância podem aparecer.',
+        variant: 'info',
+      };
+    }
+    return null;
   }
 
   private renderSummaryCard(field: EditableFieldElement): void {
@@ -1670,9 +1992,11 @@ class FieldUiController {
         ? this.lastSpellcheckedText
         : captureFieldSnapshot(field).fullText;
     const items = this.currentIssues.map((span) => buildIssuePreviewItem(sourceText, span));
+    const isAnalyzing = this.isAiPreviewPendingOrInFlight();
+    const notice = this.resolveSummaryNotice(items.length, isAnalyzing);
     const footerHint =
       items.length > 0
-        ? this.isAiPreviewInFlight
+        ? isAnalyzing
           ? 'Verificando pontuação e concordância com IA...'
           : 'Dê dois cliques no ícone para aplicar as correções'
         : undefined;
@@ -1682,9 +2006,10 @@ class FieldUiController {
     this.issueCard.showSummary(
       {
         items,
-        isAnalyzing: this.isAiPreviewInFlight,
+        isAnalyzing,
         isClean: this.triggerButton.isVerifiedClean(),
         emptyMessage: this.resolveSummaryEmptyMessage(sourceText),
+        ...(notice ? { notice: notice.text, noticeVariant: notice.variant } : {}),
         ...(footerHint !== undefined ? { footerHint } : {}),
         theme: this.underlineOverlay.getTheme(),
       },
@@ -1693,6 +2018,17 @@ class FieldUiController {
       this.win.innerHeight
     );
     this.triggerButton.setExpanded(true);
+    this.startSummaryKeepalive();
+  }
+
+  private canForceTransientRetryOnClick(): boolean {
+    return (
+      this.canRunAiPreview() &&
+      this.aiPreviewedContentVersion !== this.fieldContentVersion &&
+      !this.isAiPreviewInFlight &&
+      this.triggerButton.getState() === 'idle' &&
+      (this.lastPreviewBackoffWasTransient || this.aiPreviewSkipReason === 'transient_error')
+    );
   }
 
   private handleTriggerSingleClick(): void {
@@ -1706,6 +2042,10 @@ class FieldUiController {
     }
     this.popover.hide();
     if (this.shouldStartPreviewOnHover(Date.now())) {
+      this.scheduleAiPreview(field, 0);
+    } else if (this.canForceTransientRetryOnClick()) {
+      this.aiPreviewBackoffUntilMs = 0;
+      this.lastPreviewBackoffWasTransient = false;
       this.scheduleAiPreview(field, 0);
     }
     this.renderSummaryCard(field);
@@ -1788,15 +2128,18 @@ class FieldUiController {
 
   private recordCleanRevisionCache(field: EditableFieldElement, outcome: RevisionOutcome): boolean {
     const resolvedFullText = outcome.appliedFullText ?? this.lastObservedFieldText;
+    const normalizedApplied = normalizeComparableText(resolvedFullText);
     const isClean =
       !outcome.wasPartialSelection &&
-      (resolvedFullText.trim().length > 0 || outcome.correctionCount > 0);
+      (normalizedApplied.trim().length > 0 || outcome.correctionCount > 0);
     if (!outcome.wasPartialSelection && outcome.appliedFullText !== undefined) {
-      this.lastAiPreviewedText = outcome.appliedFullText;
+      this.lastAiPreviewedText = normalizedApplied;
       this.aiPreviewedContentVersion = this.fieldContentVersion;
-      this.fieldAiCache.set(field, {
-        textFingerprint: computeTextFingerprint(outcome.appliedFullText),
+      this.aiPreviewSkipReason = null;
+      this.storeFieldAiCacheEntry(field, {
+        textFingerprint: computeTextFingerprint(normalizedApplied),
         issues: [],
+        correctedText: normalizedApplied,
         verifiedClean: isClean,
       });
     }
@@ -1855,6 +2198,7 @@ class FieldUiController {
       this.rafId = null;
     }
     this.cancelDeferredFocusSync();
+    this.stopSummaryKeepalive();
     this.clearSpellcheckTimers();
     this.clearCorrectionHighlights();
     this.clearHoverHideTimer();

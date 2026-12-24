@@ -8,6 +8,7 @@ export interface RevisionInput {
   readonly text: string;
   readonly language: SupportedLanguage;
   readonly requestId: string;
+  readonly includeExplanations?: boolean;
 }
 
 export interface RevisionOutput {

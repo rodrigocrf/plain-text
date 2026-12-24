@@ -292,4 +292,63 @@ describe('computeTextDiffHunks', () => {
     ]);
     expect(sharedSpans.map((s) => s.description)).toEqual([sharedRule, sharedRule]);
   });
+
+  it('consolida próclise e locuções hifenizadas em 1 único span sem espaço extra e descreve remoção de acento corretamente', () => {
+    const original =
+      'O software, que conecta-se ao calendário, ajuda no dia-a-dia, evita idéias e intuíto ruins, e não esqueça-se da infra-estrutura.';
+    const corrected =
+      'O software, que se conecta ao calendário, ajuda no dia a dia, evita ideias e intuito ruins, e não se esqueça da infraestrutura.';
+
+    const spans = computeErrorSpansFromDiff(original, corrected);
+    const items = spans.map((s) => ({
+      excerpt: original.slice(s.start, s.end),
+      suggestion: s.suggestion,
+      description: s.description,
+    }));
+
+    expect(items).toEqual([
+      {
+        excerpt: 'conecta-se',
+        suggestion: 'se conecta',
+        description:
+          'Palavra atrativa anterior (como pronome relativo ou advérbio negativo) exige próclise.',
+      },
+      {
+        excerpt: 'dia-a-dia',
+        suggestion: 'dia a dia',
+        description: 'Pelo Acordo Ortográfico vigente, esta palavra ou locução grafa-se sem hífen.',
+      },
+      {
+        excerpt: 'idéias',
+        suggestion: 'ideias',
+        description:
+          'Esta palavra não leva acento gráfico conforme as regras atuais de acentuação do português.',
+      },
+      {
+        excerpt: 'intuíto',
+        suggestion: 'intuito',
+        description:
+          'Esta palavra não leva acento gráfico conforme as regras atuais de acentuação do português.',
+      },
+      {
+        excerpt: 'esqueça-se',
+        suggestion: 'se esqueça',
+        description:
+          'Palavra atrativa anterior (como pronome relativo ou advérbio negativo) exige próclise.',
+      },
+      {
+        excerpt: 'infra-estrutura',
+        suggestion: 'infraestrutura',
+        description: 'Pelo Acordo Ortográfico vigente, esta palavra ou locução grafa-se sem hífen.',
+      },
+    ]);
+  });
+
+  it('alinha linhas por LCS quando o número de quebras de linha difere sem colapsar o texto inteiro', () => {
+    const original = 'Linha um correta.\n\nLinha com corrije.\n\nLinha final correta.';
+    const corrected = 'Linha um correta.\nLinha com corrige.\n\nLinha final correta.';
+    const hunks = computeTextDiffHunks(original, corrected);
+    expect(applyHunks(original, hunks)).toBe(corrected);
+    expect(hunks.length).toBeGreaterThanOrEqual(2);
+  });
 });

@@ -117,6 +117,7 @@ export type SpellcheckTextResponse =
     };
 
 export type PreviewRevisionSource = 'ai' | 'skipped';
+export type PreviewSkipReason = 'rate_limited' | 'transient_error' | 'unavailable';
 
 export type PreviewRevisionResponse =
   | {
@@ -124,6 +125,8 @@ export type PreviewRevisionResponse =
       readonly requestId: string;
       readonly issues: readonly SpellcheckWordSpan[];
       readonly source: PreviewRevisionSource;
+      readonly correctedText?: string;
+      readonly skipReason?: PreviewSkipReason;
       readonly retryAfterMs?: number;
     }
   | {

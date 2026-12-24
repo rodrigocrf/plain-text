@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { detectSensitiveContent, passesLuhnCheck } from '@/core/security/sensitive-content';
-import { reassembleChunks, splitTextIntoChunks } from '@/core/text/chunker';
+import {
+  reassembleChunks,
+  splitIntoLines,
+  splitIntoSentences,
+  splitTextIntoChunks,
+} from '@/core/text/chunker';
 import { countCorrections } from '@/core/text/diff-counter';
 
 describe('chunker, diff-counter e sensitive-content', () => {
@@ -27,6 +32,24 @@ describe('chunker, diff-counter e sensitive-content', () => {
     const chunks = splitTextIntoChunks(longParagraph, 400);
     expect(chunks.length).toBeGreaterThan(2);
     expect(reassembleChunks(chunks)).toBe(longParagraph);
+  });
+
+  it('divide por linhas e por sentenças preservando abreviações em pt-BR e separadores exatos', () => {
+    const withAbbrev =
+      'Dr. João enviou o doc. ex. na pág. 12 para J. Silva. Hoje vamos revisar! Tudo certo? Sim.';
+    const sentences = splitIntoSentences(withAbbrev);
+    expect(sentences.map((s) => s.text)).toEqual([
+      'Dr. João enviou o doc. ex. na pág. 12 para J. Silva.',
+      'Hoje vamos revisar!',
+      'Tudo certo?',
+      'Sim.',
+    ]);
+    expect(reassembleChunks(sentences)).toBe(withAbbrev);
+
+    const multiline = 'Linha 1.\r\nLinha 2.\nLinha 3.';
+    const lines = splitIntoLines(multiline);
+    expect(lines.map((l) => l.text)).toEqual(['Linha 1.', 'Linha 2.', 'Linha 3.']);
+    expect(reassembleChunks(lines)).toBe(multiline);
   });
 
   it('conta correções deterministicamente entre texto original e corrigido', () => {

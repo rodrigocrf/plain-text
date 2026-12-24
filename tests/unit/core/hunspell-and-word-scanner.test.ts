@@ -172,4 +172,72 @@ describe('HunspellChecker e word-scanner (offline pt-BR)', () => {
       'A vogal "u" tônica em hiato, sozinha na sílaba, leva acento agudo ("conteúdo").'
     );
   });
+
+  it('cobre gabarito completo de regras locais determinísticas com zero falsos positivos em estrangeirismos, siglas, URLs e exceções', () => {
+    const dictDir = path.resolve(import.meta.dirname, '../../../node_modules/dictionary-pt');
+    const aff = fs.readFileSync(path.join(dictDir, 'index.aff'), 'utf8');
+    const dic = fs.readFileSync(path.join(dictDir, 'index.dic'), 'utf8');
+    const checker = new HunspellChecker(aff, dic);
+
+    const textWithErrors = [
+      'Olá pessoal,',
+      '',
+      'Fazem seis meses que começamos. Antes disso, haviam reuniões demais e muitos relatóios preenchidos à mão. A equipe andava meia sobrecarregada. Devido a falta de um fluxo claro, era um mal hábito.',
+      '',
+      'O software, que conecta-se ao calendário, traz um dashboard simples. A mudança implicou em um investimento de R$ 1.250,00.',
+      '',
+      'Em relação as metas, temos clareza sobre a pasta aonde os arquivos ficam salvos. Algumas pessoas preferem o e-mail do que o chat. Se você quer entender o por que de cada mudança, vale assistir o vídeo. Isso ajuda no dia-a-dia e evita que boas idéias se percam.',
+      '',
+      'Daqui há duas semanas, faremos uma seção de treinamento sobre o porjeto, das 14h às 15h30. O intuíto é analizar sugestões, ajustar a infra-estrutura e propor uma auto-avaliação. À pedido de colegas, ficará disponível à partir de janeiro. Segue anexo as planilhas. Não vamos paralizar, mas precisa-se de voluntários. Por favor, não esqueça-se de preencher até sexta-feira ou consulte https://example.com/guias/revisao-automatica.',
+    ].join('\n');
+
+    const detected = findLocalWritingIssues(textWithErrors, checker);
+    const excerpts = detected.map((s) => textWithErrors.slice(s.start, s.end));
+
+    expect(excerpts).toContain('Olá');
+    expect(excerpts).toContain('Fazem seis meses');
+    expect(excerpts).toContain('haviam reuniões');
+    expect(excerpts).toContain('relatóios');
+    expect(excerpts).toContain('meia');
+    expect(excerpts).toContain('mal');
+    expect(excerpts).toContain('conecta-se');
+    expect(excerpts).toContain('aonde');
+    expect(excerpts).toContain('do que');
+    expect(excerpts).toContain('por que');
+    expect(excerpts).toContain('dia-a-dia');
+    expect(excerpts).toContain('idéias');
+    expect(excerpts).toContain('há');
+    expect(excerpts).toContain('seção');
+    expect(excerpts).toContain('porjeto');
+    expect(excerpts).toContain('intuíto');
+    expect(excerpts).toContain('analizar');
+    expect(excerpts).toContain('infra-estrutura');
+    expect(excerpts).toContain('auto-avaliação');
+    expect(excerpts).toContain('À');
+    expect(excerpts).toContain('à');
+    expect(excerpts).toContain('Segue anexo as');
+    expect(excerpts).toContain('paralizar');
+    expect(excerpts).toContain('esqueça-se');
+    // Jamais acusar dashboard, precisa-se de voluntários, à mão, às 15h30 ou a URL
+    expect(excerpts).not.toContain('dashboard');
+    expect(excerpts).not.toContain('precisa-se');
+    expect(excerpts).not.toContain('revisao-automatica');
+
+    // Texto limpo contendo todos os 10 grupos de falsos positivos esperados deve retornar 0 erros
+    const cleanExpectedNoFalsePositives = [
+      'Olá, pessoal,',
+      '',
+      'Faz seis meses que começamos a rever a nossa forma de trabalhar, e chegou a hora de compartilhar os resultados. Antes disso, havia reuniões demais, mensagens espalhadas e muitos relatórios preenchidos à mão. A equipe de atendimento andava meio sobrecarregada. Quase ninguém conseguia planejar antecipadamente a semana. Devido à falta de um fluxo claro, cada área criava sua própria planilha, o que aumentava o retrabalho. Era um mau hábito que precisávamos abandonar.',
+      '',
+      'Depois de várias semanas de testes com voluntários de três áreas diferentes, decidimos adotar uma nova plataforma. O software, que se conecta ao nosso calendário, traz um dashboard simples, mas muito poderoso. O chat e a agenda agora foram integrados em uma única tela, que funciona como um elo de ligação entre os times. Na prática, eliminam-se várias etapas manuais. Hoje, um deploy é liberado em poucas horas, com exceção dos casos que envolvem a LGPD. A mudança implicou um investimento de R$ 1.250,00 por equipe, valor que deve ser recuperado até março.',
+      '',
+      'Em relação às metas do trimestre, o tempo caiu 15%, e o feedback dos participantes foi muito positivo. Algumas pessoas ainda preferem o e-mail ao chat, e tudo bem. Se você quer entender o porquê de cada mudança, vale assistir ao vídeo gravado pela Marina Costa, nossa gerente de TI. Agora se criam tarefas direto das conversas, o que ajuda no dia a dia e evita que boas ideias se percam.',
+      '',
+      'Daqui a duas semanas, faremos uma sessão de treinamento sobre o projeto, das 14h às 15h30. O intuito é analisar sugestões, ajustar a infraestrutura e propor uma autoavaliação a cada time. A pedido de vários colegas, o material de apoio será gratuito e ficará disponível a partir de janeiro. Seguem anexas as planilhas com o cronograma. Não vamos paralisar as atividades, mas precisa-se de voluntários para acompanhar a migração. Por favor, não se esqueça de preencher o formulário até sexta-feira. Caso tenha alguma dúvida, participe do plantão de suporte ao meio-dia e meia ou consulte o guia em https://example.com/guias/revisao-automatica.',
+      '',
+      'Queremos deixar claro aonde pretendemos chegar: um ambiente em que os times têm autonomia e sobra tempo para o descanso e o entretenimento. Há meses ouvimos esse pedido, enquanto o almoço esquentava no micro-ondas. Sugestões continuam muito bem-vindas.',
+    ].join('\n');
+
+    expect(findLocalWritingIssues(cleanExpectedNoFalsePositives, checker)).toEqual([]);
+  });
 });

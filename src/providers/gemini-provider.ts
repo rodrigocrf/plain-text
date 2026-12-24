@@ -29,7 +29,12 @@ export const DEFAULT_GEMINI_MODEL_ID = 'gemini-flash-latest';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GEMINI_TEMPERATURE = 0;
 const MIN_OUTPUT_TOKENS = 512;
+const COMPACT_MIN_OUTPUT_TOKENS = 256;
 const MAX_OUTPUT_TOKENS = 8192;
+const COMPACT_OUTPUT_RATIO = 1.4;
+const COMPACT_OUTPUT_PADDING_TOKENS = 192;
+const DETAILED_OUTPUT_RATIO = 2.5;
+const DETAILED_OUTPUT_PADDING_TOKENS = 512;
 const THINKING_ERROR_PATTERN = /thinking/i;
 
 const modelsRejectedThinkingConfig = new Set<string>();
@@ -54,9 +59,14 @@ export function resolveThinkingConfigForModel(modelId: string): GeminiThinkingCo
   return undefined;
 }
 
-function computeMaxOutputTokens(inputLength: number): number {
-  const estimated = Math.ceil(inputLength * 2.5) + 512;
-  return Math.max(MIN_OUTPUT_TOKENS, Math.min(MAX_OUTPUT_TOKENS, estimated));
+function computeMaxOutputTokens(inputLength: number, includeExplanations: boolean): number {
+  const ratio = includeExplanations ? DETAILED_OUTPUT_RATIO : COMPACT_OUTPUT_RATIO;
+  const padding = includeExplanations
+    ? DETAILED_OUTPUT_PADDING_TOKENS
+    : COMPACT_OUTPUT_PADDING_TOKENS;
+  const minTokens = includeExplanations ? MIN_OUTPUT_TOKENS : COMPACT_MIN_OUTPUT_TOKENS;
+  const estimated = Math.ceil(inputLength * ratio) + padding;
+  return Math.max(minTokens, Math.min(MAX_OUTPUT_TOKENS, estimated));
 }
 
 const PREFERRED_FLASH_MODELS: readonly string[] = [
@@ -83,7 +93,20 @@ export interface GeminiProviderOptions {
   readonly sleepImpl?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly timeoutMs?: number;
   readonly maxRetries?: number;
+  readonly retryOnRateLimit?: boolean;
 }
+
+const GEMINI_COMPACT_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    correctedText: {
+      type: 'STRING',
+      description:
+        'Texto integral revisado em português do Brasil com ortografia, acentuação, vírgulas, pontuação, concordância e semântica corrigidas.',
+    },
+  },
+  required: ['correctedText'],
+} as const;
 
 const GEMINI_RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -125,6 +148,7 @@ function buildGeminiPayload(
   systemInstruction: string,
   userContent: string,
   inputLength: number,
+  includeExplanations: boolean,
   thinkingConfig?: GeminiThinkingConfig
 ): string {
   return JSON.stringify({
@@ -139,10 +163,10 @@ function buildGeminiPayload(
     ],
     generationConfig: {
       temperature: GEMINI_TEMPERATURE,
-      maxOutputTokens: computeMaxOutputTokens(inputLength),
+      maxOutputTokens: computeMaxOutputTokens(inputLength, includeExplanations),
       ...(thinkingConfig ? { thinkingConfig } : {}),
       responseMimeType: 'application/json',
-      responseSchema: GEMINI_RESPONSE_SCHEMA,
+      responseSchema: includeExplanations ? GEMINI_RESPONSE_SCHEMA : GEMINI_COMPACT_RESPONSE_SCHEMA,
     },
   });
 }
@@ -302,6 +326,7 @@ export class GeminiProvider implements AIProvider {
   private readonly sleepImpl: ((ms: number, signal: AbortSignal) => Promise<void>) | undefined;
   private readonly timeoutMs: number | undefined;
   private readonly maxRetries: number | undefined;
+  private readonly retryOnRateLimit: boolean | undefined;
 
   constructor(options: GeminiProviderOptions) {
     this.apiKey = options.apiKey;
@@ -311,6 +336,7 @@ export class GeminiProvider implements AIProvider {
     this.sleepImpl = options.sleepImpl;
     this.timeoutMs = options.timeoutMs;
     this.maxRetries = options.maxRetries;
+    this.retryOnRateLimit = options.retryOnRateLimit;
   }
 
   private buildHttpOptions(
@@ -325,6 +351,7 @@ export class GeminiProvider implements AIProvider {
     readonly sleepImpl?: (ms: number, signal: AbortSignal) => Promise<void>;
     readonly timeoutMs?: number;
     readonly maxRetries?: number;
+    readonly retryOnRateLimit?: boolean;
   } {
     const retries = overrideMaxRetries ?? this.maxRetries;
     return {
@@ -335,6 +362,7 @@ export class GeminiProvider implements AIProvider {
       ...(this.sleepImpl ? { sleepImpl: this.sleepImpl } : {}),
       ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
       ...(retries !== undefined ? { maxRetries: retries } : {}),
+      ...(this.retryOnRateLimit !== undefined ? { retryOnRateLimit: this.retryOnRateLimit } : {}),
     };
   }
 
@@ -429,11 +457,18 @@ export class GeminiProvider implements AIProvider {
     modelId: string,
     prompt: { readonly system: string; readonly user: string },
     inputLength: number,
+    includeExplanations: boolean,
     requestId: string,
     signal: AbortSignal
   ): Promise<Result<HttpJsonResponse, RevisionError>> {
     const thinkingConfig = resolveThinkingConfigForModel(modelId);
-    const payload = buildGeminiPayload(prompt.system, prompt.user, inputLength, thinkingConfig);
+    const payload = buildGeminiPayload(
+      prompt.system,
+      prompt.user,
+      inputLength,
+      includeExplanations,
+      thinkingConfig
+    );
     const first = await this.callGenerateContent(modelId, payload, requestId, signal);
     if (!first.ok) {
       return first;
@@ -445,7 +480,12 @@ export class GeminiProvider implements AIProvider {
       THINKING_ERROR_PATTERN.test(first.value.bodyText)
     ) {
       modelsRejectedThinkingConfig.add(modelId);
-      const fallbackPayload = buildGeminiPayload(prompt.system, prompt.user, inputLength);
+      const fallbackPayload = buildGeminiPayload(
+        prompt.system,
+        prompt.user,
+        inputLength,
+        includeExplanations
+      );
       return this.callGenerateContent(modelId, fallbackPayload, `${requestId}_nt`, signal);
     }
 
@@ -456,12 +496,16 @@ export class GeminiProvider implements AIProvider {
     input: RevisionInput,
     signal: AbortSignal
   ): Promise<Result<RevisionOutput, RevisionError>> {
-    const prompt = buildProofreadMessages(input.text, input.language);
+    const includeExplanations = input.includeExplanations !== false;
+    const prompt = buildProofreadMessages(input.text, input.language, undefined, {
+      includeExplanations,
+    });
 
     let httpResult = await this.executeGenerateWithFallback(
       this.modelId,
       prompt,
       input.text.length,
+      includeExplanations,
       input.requestId,
       signal
     );
@@ -478,6 +522,7 @@ export class GeminiProvider implements AIProvider {
         discovered.value,
         prompt,
         input.text.length,
+        includeExplanations,
         input.requestId,
         signal
       );

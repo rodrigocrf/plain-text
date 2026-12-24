@@ -16,7 +16,9 @@ import {
   packTextChunks,
   reassembleChunks,
   splitIntoCacheableUnits,
+  splitIntoLines,
   splitIntoParagraphs,
+  splitIntoSentences,
   type TextChunk,
 } from '@/core/text/chunker';
 import { countCorrections } from '@/core/text/diff-counter';
@@ -30,6 +32,7 @@ import {
   MAX_RETRY_ATTEMPTS,
   PREVIEW_ERROR_BACKOFF_MS,
   PREVIEW_RATE_LIMIT_MAX_REQUESTS,
+  PREVIEW_TRANSIENT_BACKOFF_MS,
   REALTIME_AI_PREVIEW_MAX_RETRIES,
   REALTIME_AI_PREVIEW_MIN_CHARS,
   REALTIME_AI_PREVIEW_TIMEOUT_MS,
@@ -38,7 +41,11 @@ import {
   type SupportedLanguage,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
-import type { PreviewRevisionSource, SpellcheckWordSpan } from '@/shared/messages';
+import type {
+  PreviewRevisionSource,
+  PreviewSkipReason,
+  SpellcheckWordSpan,
+} from '@/shared/messages';
 import {
   hasActiveConsent,
   isHostnameDisabled,
@@ -46,9 +53,12 @@ import {
 } from '@/shared/storage-schema';
 
 const VOLATILE_CACHE_MAX_ENTRIES = 24;
-const CHUNK_CACHE_MAX_ENTRIES = 64;
+const CHUNK_CACHE_MAX_ENTRIES = 128;
 const VOLATILE_CACHE_TTL_MS = 5 * 60 * 1_000;
 const MAX_CONCURRENT_CHUNKS = 3;
+const MIN_CACHED_SINGLE_LINE_CHARS = 12;
+const MIN_CACHED_SENTENCE_CHARS = 12;
+const COMPLETE_SENTENCE_END_PATTERN = /[.!?…]["'”’)\]]*$/;
 
 interface CachedChunkValue {
   readonly correctedText: string;
@@ -122,6 +132,8 @@ export interface PreviewRevisionParams extends ReviseTextParams {
 export interface PreviewRevisionOutcome {
   readonly source: PreviewRevisionSource;
   readonly issues: readonly SpellcheckWordSpan[];
+  readonly correctedText?: string;
+  readonly skipReason?: PreviewSkipReason;
   readonly retryAfterMs?: number;
 }
 
@@ -140,6 +152,7 @@ interface ProviderRunOptions {
 interface ProviderBuildOverrides {
   readonly timeoutMs?: number;
   readonly maxRetries?: number;
+  readonly retryOnRateLimit?: boolean;
 }
 
 export interface RevisionServiceDeps {
@@ -194,26 +207,22 @@ function filterExplanationsForParagraph(
   return relevant.length > 0 ? relevant : undefined;
 }
 
-function seedParagraphCacheEntries(
+function seedUnitCachePairs(
   cache: VolatileTtlCache<CachedChunkValue>,
   providerId: ProviderId,
   language: SupportedLanguage,
-  originalText: string,
-  correctedText: string,
+  origUnits: readonly string[],
+  corrUnits: readonly string[],
+  minChars: number,
   explanations?: readonly CorrectionExplanation[]
 ): void {
-  const origParagraphs = splitIntoParagraphs(originalText);
-  if (origParagraphs.length <= 1) {
+  if (origUnits.length <= 1 || origUnits.length !== corrUnits.length) {
     return;
   }
-  const corrParagraphs = splitIntoParagraphs(correctedText);
-  if (corrParagraphs.length !== origParagraphs.length) {
-    return;
-  }
-  for (let i = 0; i < origParagraphs.length; i += 1) {
-    const orig = origParagraphs[i]?.text ?? '';
-    const corr = corrParagraphs[i]?.text ?? '';
-    if (orig.trim().length > 0 && corr.trim().length > 0) {
+  for (let i = 0; i < origUnits.length; i += 1) {
+    const orig = origUnits[i] ?? '';
+    const corr = corrUnits[i] ?? '';
+    if (orig.trim().length >= minChars && corr.trim().length > 0) {
       cacheChunkPair(
         cache,
         providerId,
@@ -227,6 +236,214 @@ function seedParagraphCacheEntries(
   }
 }
 
+function isCacheableSentencePair(orig: string, corr: string): boolean {
+  const trimmedOrig = orig.trim();
+  return (
+    trimmedOrig.length >= MIN_CACHED_SENTENCE_CHARS &&
+    COMPLETE_SENTENCE_END_PATTERN.test(trimmedOrig) &&
+    corr.trim().length > 0
+  );
+}
+
+function seedSentenceCachePairs(
+  cache: VolatileTtlCache<CachedChunkValue>,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  originalBlock: string,
+  correctedBlock: string,
+  explanations?: readonly CorrectionExplanation[]
+): void {
+  const origSentences = splitIntoSentences(originalBlock);
+  const corrSentences = splitIntoSentences(correctedBlock);
+  if (origSentences.length <= 1 || origSentences.length !== corrSentences.length) {
+    return;
+  }
+  for (let i = 0; i < origSentences.length; i += 1) {
+    const orig = origSentences[i]?.text ?? '';
+    const corr = corrSentences[i]?.text ?? '';
+    if (isCacheableSentencePair(orig, corr)) {
+      cacheChunkPair(
+        cache,
+        providerId,
+        language,
+        orig,
+        corr,
+        countCorrections(orig, corr),
+        filterExplanationsForParagraph(orig, explanations)
+      );
+    }
+  }
+}
+
+function seedLineAndSentenceCachePairs(
+  cache: VolatileTtlCache<CachedChunkValue>,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  originalText: string,
+  correctedText: string,
+  explanations?: readonly CorrectionExplanation[]
+): void {
+  if (originalText.includes('\n') && correctedText.includes('\n')) {
+    const origLines = originalText.split('\n');
+    const corrLines = correctedText.split('\n');
+    seedUnitCachePairs(
+      cache,
+      providerId,
+      language,
+      origLines,
+      corrLines,
+      MIN_CACHED_SINGLE_LINE_CHARS,
+      explanations
+    );
+    if (origLines.length === corrLines.length) {
+      for (let i = 0; i < origLines.length; i += 1) {
+        seedSentenceCachePairs(
+          cache,
+          providerId,
+          language,
+          origLines[i] ?? '',
+          corrLines[i] ?? '',
+          explanations
+        );
+      }
+    }
+    return;
+  }
+  seedSentenceCachePairs(cache, providerId, language, originalText, correctedText, explanations);
+}
+
+function seedIncrementalCacheEntries(
+  cache: VolatileTtlCache<CachedChunkValue>,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  originalText: string,
+  correctedText: string,
+  explanations?: readonly CorrectionExplanation[]
+): void {
+  const origParagraphs = splitIntoParagraphs(originalText);
+  if (origParagraphs.length > 1) {
+    const corrParagraphs = splitIntoParagraphs(correctedText);
+    seedUnitCachePairs(
+      cache,
+      providerId,
+      language,
+      origParagraphs.map((p) => p.text),
+      corrParagraphs.map((p) => p.text),
+      1,
+      explanations
+    );
+    if (origParagraphs.length === corrParagraphs.length) {
+      for (let i = 0; i < origParagraphs.length; i += 1) {
+        seedLineAndSentenceCachePairs(
+          cache,
+          providerId,
+          language,
+          origParagraphs[i]?.text ?? '',
+          corrParagraphs[i]?.text ?? '',
+          explanations
+        );
+      }
+    }
+    return;
+  }
+  seedLineAndSentenceCachePairs(
+    cache,
+    providerId,
+    language,
+    originalText,
+    correctedText,
+    explanations
+  );
+}
+
+function attachOuterSeparator(chunks: readonly TextChunk[], outerSeparator: string): TextChunk[] {
+  if (chunks.length === 0 || outerSeparator.length === 0) {
+    return [...chunks];
+  }
+  const last = chunks[chunks.length - 1];
+  if (!last) {
+    return [...chunks];
+  }
+  return [
+    ...chunks.slice(0, -1),
+    { text: last.text, separatorAfter: `${last.separatorAfter}${outerSeparator}` },
+  ];
+}
+
+function hasAnyCachedSubUnit(
+  subUnits: readonly TextChunk[],
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  chunkCache: VolatileTtlCache<CachedChunkValue>
+): boolean {
+  for (const sub of subUnits) {
+    if (
+      sub.text.trim().length > 0 &&
+      chunkCache.get(buildTextCacheKey(providerId, language, sub.text)) !== null
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function expandSentencesIfCached(
+  chunk: TextChunk,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  chunkCache: VolatileTtlCache<CachedChunkValue>
+): TextChunk[] | null {
+  const sentences = splitIntoSentences(chunk.text);
+  if (sentences.length <= 1 || !hasAnyCachedSubUnit(sentences, providerId, language, chunkCache)) {
+    return null;
+  }
+  return attachOuterSeparator(sentences, chunk.separatorAfter);
+}
+
+function expandLinesIfCached(
+  unit: TextChunk,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  chunkCache: VolatileTtlCache<CachedChunkValue>
+): TextChunk[] | null {
+  const lines = attachOuterSeparator(splitIntoLines(unit.text), unit.separatorAfter);
+  if (lines.length <= 1) {
+    return null;
+  }
+  const expanded: TextChunk[] = [];
+  let foundHit = false;
+  for (const line of lines) {
+    if (
+      line.text.trim().length > 0 &&
+      chunkCache.get(buildTextCacheKey(providerId, language, line.text)) !== null
+    ) {
+      foundHit = true;
+      expanded.push(line);
+      continue;
+    }
+    const sentenceExpansion = expandSentencesIfCached(line, providerId, language, chunkCache);
+    if (sentenceExpansion) {
+      foundHit = true;
+      expanded.push(...sentenceExpansion);
+      continue;
+    }
+    expanded.push(line);
+  }
+  return foundHit ? expanded : null;
+}
+
+function expandUnitWithCacheHits(
+  unit: TextChunk,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  chunkCache: VolatileTtlCache<CachedChunkValue>
+): TextChunk[] | null {
+  if (unit.text.includes('\n')) {
+    return expandLinesIfCached(unit, providerId, language, chunkCache);
+  }
+  return expandSentencesIfCached(unit, providerId, language, chunkCache);
+}
+
 function flushPendingUnits(pendingRun: TextChunk[], target: PlannedChunkItem[]): void {
   if (pendingRun.length === 0) {
     return;
@@ -235,6 +452,33 @@ function flushPendingUnits(pendingRun: TextChunk[], target: PlannedChunkItem[]):
     target.push({ kind: 'pending', chunk: packed });
   }
   pendingRun.length = 0;
+}
+
+function pushLeafUnitToPlan(
+  unit: TextChunk,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  chunkCache: VolatileTtlCache<CachedChunkValue>,
+  pendingRun: TextChunk[],
+  plan: PlannedChunkItem[]
+): void {
+  if (unit.text.trim().length === 0) {
+    flushPendingUnits(pendingRun, plan);
+    plan.push({ kind: 'resolved', chunk: unit, correctionCount: 0 });
+    return;
+  }
+  const cached = chunkCache.get(buildTextCacheKey(providerId, language, unit.text));
+  if (cached) {
+    flushPendingUnits(pendingRun, plan);
+    plan.push({
+      kind: 'resolved',
+      chunk: { text: cached.correctedText, separatorAfter: unit.separatorAfter },
+      correctionCount: cached.correctionCount,
+      ...(cached.explanations ? { explanations: cached.explanations } : {}),
+    });
+    return;
+  }
+  pendingRun.push(unit);
 }
 
 function planRevisionChunks(
@@ -248,26 +492,50 @@ function planRevisionChunks(
   const pendingRun: TextChunk[] = [];
 
   for (const unit of units) {
-    if (unit.text.trim().length === 0) {
-      flushPendingUnits(pendingRun, plan);
-      plan.push({ kind: 'resolved', chunk: unit, correctionCount: 0 });
+    if (
+      unit.text.trim().length === 0 ||
+      chunkCache.get(buildTextCacheKey(providerId, language, unit.text)) !== null
+    ) {
+      pushLeafUnitToPlan(unit, providerId, language, chunkCache, pendingRun, plan);
       continue;
     }
-    const cached = chunkCache.get(buildTextCacheKey(providerId, language, unit.text));
-    if (cached) {
-      flushPendingUnits(pendingRun, plan);
-      plan.push({
-        kind: 'resolved',
-        chunk: { text: cached.correctedText, separatorAfter: unit.separatorAfter },
-        correctionCount: cached.correctionCount,
-        ...(cached.explanations ? { explanations: cached.explanations } : {}),
-      });
+    const expanded = expandUnitWithCacheHits(unit, providerId, language, chunkCache);
+    if (expanded) {
+      for (const subUnit of expanded) {
+        pushLeafUnitToPlan(subUnit, providerId, language, chunkCache, pendingRun, plan);
+      }
       continue;
     }
     pendingRun.push(unit);
   }
   flushPendingUnits(pendingRun, plan);
   return plan;
+}
+
+function recordChunkRevisionCache(
+  chunkCache: VolatileTtlCache<CachedChunkValue>,
+  providerId: ProviderId,
+  language: SupportedLanguage,
+  originalText: string,
+  output: RevisionOutput
+): void {
+  cacheChunkPair(
+    chunkCache,
+    providerId,
+    language,
+    originalText,
+    output.correctedText,
+    output.correctionCount,
+    output.explanations
+  );
+  seedIncrementalCacheEntries(
+    chunkCache,
+    providerId,
+    language,
+    originalText,
+    output.correctedText,
+    output.explanations
+  );
 }
 
 async function reviseSingleChunk(
@@ -285,29 +553,18 @@ async function reviseSingleChunk(
   const chunkRequestId =
     totalChunks > 1 ? `${params.requestId}_c${String(index + 1)}` : params.requestId;
   const res = await provider.revise(
-    { text: chunk.text, language: params.language, requestId: chunkRequestId },
+    {
+      text: chunk.text,
+      language: params.language,
+      requestId: chunkRequestId,
+      includeExplanations: false,
+    },
     signal
   );
   if (!res.ok) {
     return res;
   }
-  cacheChunkPair(
-    chunkCache,
-    provider.id,
-    params.language,
-    chunk.text,
-    res.value.correctedText,
-    res.value.correctionCount,
-    res.value.explanations
-  );
-  seedParagraphCacheEntries(
-    chunkCache,
-    provider.id,
-    params.language,
-    chunk.text,
-    res.value.correctedText,
-    res.value.explanations
-  );
+  recordChunkRevisionCache(chunkCache, provider.id, params.language, chunk.text, res.value);
   return ok({
     chunk: { text: res.value.correctedText, separatorAfter: chunk.separatorAfter },
     correctionCount: res.value.correctionCount,
@@ -466,6 +723,7 @@ export class RevisionService {
         this.deps.timeoutMs ?? REQUEST_TIMEOUT_MS,
         REALTIME_AI_PREVIEW_TIMEOUT_MS
       ),
+      retryOnRateLimit: false,
     };
   }
 
@@ -643,6 +901,7 @@ export class RevisionService {
         result.value.correctedText,
         result.value.explanations
       ),
+      correctedText: result.value.correctedText,
     };
   }
 
@@ -673,6 +932,7 @@ export class RevisionService {
       return {
         source: 'skipped',
         issues: [],
+        skipReason: 'rate_limited',
         retryAfterMs: error.retryAfterMs ?? PREVIEW_ERROR_BACKOFF_MS,
       };
     }
@@ -681,9 +941,14 @@ export class RevisionService {
       error.code === 'PROVIDER_UNAVAILABLE' ||
       error.code === 'TIMEOUT'
     ) {
-      return { source: 'skipped', issues: [], retryAfterMs: PREVIEW_ERROR_BACKOFF_MS };
+      return {
+        source: 'skipped',
+        issues: [],
+        skipReason: 'transient_error',
+        retryAfterMs: PREVIEW_TRANSIENT_BACKOFF_MS,
+      };
     }
-    return { source: 'skipped', issues: [] };
+    return { source: 'skipped', issues: [], skipReason: 'unavailable' };
   }
 
   public async testProviderConnection(
@@ -716,6 +981,21 @@ export class RevisionService {
     return null;
   }
 
+  private buildProviderRetryOptions(overrides?: ProviderBuildOverrides): {
+    readonly timeoutMs?: number;
+    readonly maxRetries?: number;
+    readonly retryOnRateLimit?: boolean;
+  } {
+    const timeoutMs = overrides?.timeoutMs ?? this.deps.timeoutMs;
+    const maxRetries = overrides?.maxRetries ?? this.deps.maxRetries;
+    const retryOnRateLimit = overrides?.retryOnRateLimit;
+    return {
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(maxRetries !== undefined ? { maxRetries } : {}),
+      ...(retryOnRateLimit !== undefined ? { retryOnRateLimit } : {}),
+    };
+  }
+
   private async buildProvider(
     providerId: ProviderId,
     overrides?: ProviderBuildOverrides
@@ -728,17 +1008,13 @@ export class RevisionService {
           ])
         : [null, null];
 
-    const effectiveTimeoutMs = overrides?.timeoutMs ?? this.deps.timeoutMs;
-    const effectiveMaxRetries = overrides?.maxRetries ?? this.deps.maxRetries;
-
     return createAIProvider(providerId, {
       geminiApiKey,
       geminiModelId,
       onGeminiModelResolved: (modelId) => this.deps.storage.saveGeminiModelId(modelId),
       ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
       ...(this.deps.sleepImpl ? { sleepImpl: this.deps.sleepImpl } : {}),
-      ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
-      ...(effectiveMaxRetries !== undefined ? { maxRetries: effectiveMaxRetries } : {}),
+      ...this.buildProviderRetryOptions(overrides),
     });
   }
 }

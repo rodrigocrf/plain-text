@@ -25,8 +25,9 @@ interface PositionedToken {
   readonly end: number;
 }
 
-const SEGMENT_PATTERN = /[\p{L}\p{N}]+|\s+|[^\s\p{L}\p{N}]+/gu;
-const MAX_DP_TOKENS = 280;
+const SEGMENT_PATTERN = /[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*|\s+|[^\s\p{L}\p{N}]+/gu;
+const MAX_DP_TOKENS = 520;
+const MAX_LINE_DP_COUNT = 200;
 const WORD_CHAR_PATTERN = /[\p{L}\p{N}]/u;
 const PUNCTUATION_CHAR_PATTERN = /[^\s\p{L}\p{N}]/u;
 
@@ -254,6 +255,51 @@ function computeSingleBlockDiffHunks(original: string, corrected: string): TextD
   return hunksFromMatchedPairs(original, corrected, a, b, allPairs);
 }
 
+function tokenizeLinesWithOffsets(text: string): PositionedToken[] {
+  const lines: PositionedToken[] = [];
+  let start = 0;
+  while (start <= text.length) {
+    const nlIdx = text.indexOf('\n', start);
+    const end = nlIdx < 0 ? text.length : nlIdx + 1;
+    lines.push({ value: text.slice(start, end), start, end });
+    if (nlIdx < 0) {
+      break;
+    }
+    start = nlIdx + 1;
+  }
+  return lines;
+}
+
+function computeAlignedLineDiffHunks(original: string, corrected: string): TextDiffHunk[] | null {
+  const origLines = tokenizeLinesWithOffsets(original);
+  const corrLines = tokenizeLinesWithOffsets(corrected);
+  if (origLines.length > MAX_LINE_DP_COUNT || corrLines.length > MAX_LINE_DP_COUNT) {
+    return null;
+  }
+  const { prefix, suffix } = countCommonEdgeTokens(origLines, corrLines);
+  const aMid = origLines.slice(prefix, origLines.length - suffix);
+  const bMid = corrLines.slice(prefix, corrLines.length - suffix);
+  const table = buildLcsTable(aMid, bMid);
+  const midPairs = collectMatchedPairs(aMid, bMid, table);
+  const allPairs = combineEdgeAndMidPairs(
+    origLines.length,
+    corrLines.length,
+    prefix,
+    suffix,
+    midPairs
+  );
+
+  const rawLineHunks = hunksFromMatchedPairs(original, corrected, origLines, corrLines, allPairs);
+  const refined: TextDiffHunk[] = [];
+  for (const lineHunk of rawLineHunks) {
+    const origSlice = original.slice(lineHunk.start, lineHunk.end);
+    refined.push(
+      ...shiftHunks(computeSingleBlockDiffHunks(origSlice, lineHunk.replacement), lineHunk.start)
+    );
+  }
+  return refined;
+}
+
 export function computeTextDiffHunks(original: string, corrected: string): TextDiffHunk[] {
   if (original === corrected) {
     return [];
@@ -274,6 +320,10 @@ export function computeTextDiffHunks(original: string, corrected: string): TextD
         offset += origLine.length + 1;
       }
       return combined;
+    }
+    const aligned = computeAlignedLineDiffHunks(original, corrected);
+    if (aligned) {
+      return aligned;
     }
   }
 
@@ -515,6 +565,57 @@ function buildGroupContext(
   };
 }
 
+function isInlineSpaceChar(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t';
+}
+
+function trimOuterSpaceEdge(
+  orig: string,
+  repl: string,
+  maxTrim: number,
+  side: 'start' | 'end'
+): { readonly orig: string; readonly repl: string } {
+  let trimCount = 0;
+  while (trimCount < maxTrim && trimCount < orig.length && trimCount < repl.length) {
+    const oChar = side === 'end' ? orig[orig.length - 1 - trimCount] : orig[trimCount];
+    const rChar = side === 'end' ? repl[repl.length - 1 - trimCount] : repl[trimCount];
+    if (oChar !== rChar || !isInlineSpaceChar(oChar)) {
+      break;
+    }
+    trimCount += 1;
+  }
+  if (trimCount === 0) {
+    return { orig, repl };
+  }
+  return side === 'end'
+    ? { orig: orig.slice(0, -trimCount), repl: repl.slice(0, -trimCount) }
+    : { orig: orig.slice(trimCount), repl: repl.slice(trimCount) };
+}
+
+function trimCommonOuterSpaces(
+  original: string,
+  group: AnchoredHunkGroup,
+  patchStart: number,
+  patchEnd: number,
+  replacement: string
+): { readonly originalExcerpt: string; readonly replacement: string } {
+  // Quando um hunk de inserção fica logo após um espaço externo ao group (ex.: "conecta-se" -> "se conecta "),
+  // remove o espaço comum de borda para exibir exatamente "conecta-se" -> "se conecta".
+  const afterEnd = trimOuterSpaceEdge(
+    original.slice(patchStart, patchEnd),
+    replacement,
+    Math.max(0, patchEnd - group.end),
+    'end'
+  );
+  const afterStart = trimOuterSpaceEdge(
+    afterEnd.orig,
+    afterEnd.repl,
+    Math.max(0, group.start - patchStart),
+    'start'
+  );
+  return { originalExcerpt: afterStart.orig, replacement: afterStart.repl };
+}
+
 function resolveGroupData(
   original: string,
   corrected: string,
@@ -528,15 +629,15 @@ function resolveGroupData(
   const lastHunkEnd = lastHunk?.end ?? group.end;
   const patchStart = Math.min(group.start, firstHunkStart);
   const patchEnd = Math.max(group.end, lastHunkEnd);
-  const originalExcerpt = original.slice(patchStart, patchEnd);
-  const replacement = applyHunksSlice(original, sortedHunks, patchStart, patchEnd);
+  const rawReplacement = applyHunksSlice(original, sortedHunks, patchStart, patchEnd);
+  const trimmed = trimCommonOuterSpaces(original, group, patchStart, patchEnd, rawReplacement);
   const deltaBefore = computeDeltaBeforeGroup(allHunks, sortedHunks);
   const context = buildGroupContext(
     original,
     corrected,
     patchStart,
     patchEnd,
-    replacement,
+    rawReplacement,
     deltaBefore
   );
 
@@ -547,8 +648,8 @@ function resolveGroupData(
     patchEnd,
     firstHunkStart,
     lastHunkEnd,
-    originalExcerpt,
-    replacement,
+    originalExcerpt: trimmed.originalExcerpt,
+    replacement: trimmed.replacement,
     context,
   };
 }

@@ -175,6 +175,8 @@ async function handlePreviewRevision(
     requestId: req.requestId,
     issues: outcome.issues,
     source: outcome.source,
+    ...(outcome.correctedText !== undefined ? { correctedText: outcome.correctedText } : {}),
+    ...(outcome.skipReason !== undefined ? { skipReason: outcome.skipReason } : {}),
     ...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
   };
 }

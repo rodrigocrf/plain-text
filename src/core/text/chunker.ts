@@ -12,7 +12,94 @@ interface TextSegment {
 
 const PARAGRAPH_SEPARATOR_PATTERN = /\r?\n[ \t]*\r?\n/g;
 const LINE_SEPARATOR_PATTERN = /\r?\n/g;
-const SENTENCE_SEPARATOR_PATTERN = /(?<=[.!?])[ \t]+/g;
+const SENTENCE_BOUNDARY_PATTERN = /([.!?…]+)(["'”’)\]]*)([ \t]+)/g;
+const TRAILING_WORD_BEFORE_DOT_PATTERN = /([\p{L}\p{N}]+)$/u;
+const NUMBER_ONLY_PATTERN = /^\d+$/;
+
+const PORTUGUESE_ABBREVIATIONS = new Set([
+  'sr',
+  'sra',
+  'sras',
+  'srs',
+  'dr',
+  'dra',
+  'drs',
+  'dras',
+  'prof',
+  'profa',
+  'ex',
+  'etc',
+  'obs',
+  'pág',
+  'pag',
+  'págs',
+  'pags',
+  'tel',
+  'cel',
+  'art',
+  'inc',
+  'núm',
+  'num',
+  'av',
+  'doc',
+  'docs',
+  'dept',
+  'depto',
+  'ltda',
+  'fig',
+  'vol',
+  'cap',
+  'ref',
+  'att',
+  'eg',
+  'ie',
+]);
+
+function isAbbreviationDot(text: string, dotIndex: number): boolean {
+  const prefix = text.slice(0, dotIndex);
+  const wordMatch = TRAILING_WORD_BEFORE_DOT_PATTERN.exec(prefix);
+  const word = wordMatch?.[1];
+  if (!word) {
+    return false;
+  }
+  const lower = word.toLowerCase();
+  if (PORTUGUESE_ABBREVIATIONS.has(lower)) {
+    return true;
+  }
+  if (word.length === 1 && !NUMBER_ONLY_PATTERN.test(word)) {
+    return true;
+  }
+  return NUMBER_ONLY_PATTERN.test(word) && /(?:^|\n)[ \t]*\d+$/.test(prefix);
+}
+
+function splitPreservingSentences(text: string): TextSegment[] {
+  const segments: TextSegment[] = [];
+  SENTENCE_BOUNDARY_PATTERN.lastIndex = 0;
+
+  let lastIndex = 0;
+  let match: RegExpExecArray | null = SENTENCE_BOUNDARY_PATTERN.exec(text);
+  while (match !== null) {
+    const punctuation = match[1] ?? '';
+    const closing = match[2] ?? '';
+    const whitespace = match[3] ?? '';
+    const isSingleDot = punctuation === '.' && closing.length === 0;
+    if (!isSingleDot || !isAbbreviationDot(text, match.index)) {
+      const sentenceEnd = match.index + punctuation.length + closing.length;
+      segments.push({
+        content: text.slice(lastIndex, sentenceEnd),
+        separatorAfter: whitespace,
+      });
+      lastIndex = match.index + match[0].length;
+    }
+    match = SENTENCE_BOUNDARY_PATTERN.exec(text);
+  }
+
+  if (lastIndex < text.length || segments.length === 0) {
+    segments.push({ content: text.slice(lastIndex), separatorAfter: '' });
+  }
+  SENTENCE_BOUNDARY_PATTERN.lastIndex = 0;
+  return segments;
+}
 
 function splitPreservingSeparators(text: string, separatorRegex: RegExp): TextSegment[] {
   const segments: TextSegment[] = [];
@@ -74,7 +161,7 @@ function splitOversizedSegment(segment: TextSegment, maxChunkChars: number): Tex
     return appendOuterSeparator(packed, segment.separatorAfter);
   }
 
-  const sentences = splitPreservingSeparators(segment.content, SENTENCE_SEPARATOR_PATTERN);
+  const sentences = splitPreservingSentences(segment.content);
   if (sentences.length > 1) {
     const packed = packSegments(sentences, maxChunkChars);
     return appendOuterSeparator(packed, segment.separatorAfter);
@@ -99,6 +186,20 @@ function appendOuterSeparator(chunks: readonly TextChunk[], outerSeparator: stri
 
 export function splitIntoParagraphs(text: string): TextChunk[] {
   return splitPreservingSeparators(text, PARAGRAPH_SEPARATOR_PATTERN).map((seg) => ({
+    text: seg.content,
+    separatorAfter: seg.separatorAfter,
+  }));
+}
+
+export function splitIntoLines(text: string): TextChunk[] {
+  return splitPreservingSeparators(text, LINE_SEPARATOR_PATTERN).map((seg) => ({
+    text: seg.content,
+    separatorAfter: seg.separatorAfter,
+  }));
+}
+
+export function splitIntoSentences(text: string): TextChunk[] {
+  return splitPreservingSentences(text).map((seg) => ({
     text: seg.content,
     separatorAfter: seg.separatorAfter,
   }));

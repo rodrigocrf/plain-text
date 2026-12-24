@@ -19,6 +19,7 @@ export interface ProviderFactoryDeps {
   readonly sleepImpl?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly timeoutMs?: number;
   readonly maxRetries?: number;
+  readonly retryOnRateLimit?: boolean;
 }
 
 interface SharedProviderTransportOptions {
@@ -26,6 +27,7 @@ interface SharedProviderTransportOptions {
   readonly sleepImpl?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly timeoutMs?: number;
   readonly maxRetries?: number;
+  readonly retryOnRateLimit?: boolean;
 }
 
 function extractTransportOptions(deps: ProviderFactoryDeps): SharedProviderTransportOptions {
@@ -34,6 +36,7 @@ function extractTransportOptions(deps: ProviderFactoryDeps): SharedProviderTrans
     ...(deps.sleepImpl ? { sleepImpl: deps.sleepImpl } : {}),
     ...(deps.timeoutMs !== undefined ? { timeoutMs: deps.timeoutMs } : {}),
     ...(deps.maxRetries !== undefined ? { maxRetries: deps.maxRetries } : {}),
+    ...(deps.retryOnRateLimit !== undefined ? { retryOnRateLimit: deps.retryOnRateLimit } : {}),
   };
 }
 

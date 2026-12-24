@@ -1,3 +1,4 @@
+import { normalizeComparableText } from '@/core/text/text-normalization';
 import type { EditableFieldElement } from '@/content/field-detector';
 
 const EXCLUDED_CONTENTEDITABLE_ANCESTORS = 'code, pre, [contenteditable="false"]';
@@ -96,17 +97,110 @@ function pushBreakSegment(state: SegmentCollectorState): void {
   state.offset += 1;
 }
 
-function appendTextNodeSegment(node: Text, root: HTMLElement, state: SegmentCollectorState): void {
-  const block = findClosestBlockAncestor(node, root);
+function emitBlockTransitionIfNeeded(block: HTMLElement, state: SegmentCollectorState): void {
   if (state.lastBlock !== null && state.lastBlock !== block && state.segments.length > 0) {
-    const prev = state.segments[state.segments.length - 1];
-    if (prev?.kind !== 'break') {
-      pushBreakSegment(state);
+    pushBreakSegment(state);
+  }
+}
+
+function nodeContainsMeaningfulContent(node: Node, root: HTMLElement): boolean {
+  if (node !== root && isInsideExcludedNode(node, root)) {
+    return false;
+  }
+  if (node instanceof Text) {
+    return node.data.length > 0;
+  }
+  if (node instanceof HTMLElement && node.tagName.toLowerCase() === 'br') {
+    return true;
+  }
+  for (const child of Array.from(node.childNodes)) {
+    if (nodeContainsMeaningfulContent(child, root)) {
+      return true;
     }
   }
+  return false;
+}
+
+function hasFollowingContentInBlock(
+  brNode: HTMLElement,
+  block: HTMLElement,
+  root: HTMLElement
+): boolean {
+  let current: Node | null = brNode;
+  while (current && current !== block) {
+    let sibling = current.nextSibling;
+    while (sibling) {
+      if (nodeContainsMeaningfulContent(sibling, root)) {
+        return true;
+      }
+      sibling = sibling.nextSibling;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+function isSoleEmptyBlockPlaceholderBr(
+  brNode: HTMLElement,
+  block: HTMLElement,
+  root: HTMLElement
+): boolean {
+  if (block === root) {
+    return false;
+  }
+  let hasPriorContent = false;
+  let current: Node | null = brNode;
+  while (current && current !== block) {
+    let sibling = current.previousSibling;
+    while (sibling) {
+      if (nodeContainsMeaningfulContent(sibling, root)) {
+        hasPriorContent = true;
+        break;
+      }
+      sibling = sibling.previousSibling;
+    }
+    if (hasPriorContent) {
+      break;
+    }
+    current = current.parentNode;
+  }
+  return !hasPriorContent && !hasFollowingContentInBlock(brNode, block, root);
+}
+
+function appendTextNodeSegment(node: Text, root: HTMLElement, state: SegmentCollectorState): void {
   const len = node.data.length;
+  if (len === 0) {
+    return;
+  }
+  const block = findClosestBlockAncestor(node, root);
+  emitBlockTransitionIfNeeded(block, state);
   state.segments.push({ kind: 'text', node, start: state.offset, end: state.offset + len });
   state.offset += len;
+  state.lastBlock = block;
+}
+
+function appendBrSegment(
+  brNode: HTMLElement,
+  root: HTMLElement,
+  state: SegmentCollectorState
+): void {
+  const block = findClosestBlockAncestor(brNode, root);
+  if (isSoleEmptyBlockPlaceholderBr(brNode, block, root)) {
+    // Em <p>A</p><p><br></p><p>B</p> (Lexical/WhatsApp Web), o <p><br></p> é uma linha vazia:
+    // emite 1 quebra na transição de bloco e atualiza lastBlock para gerar a 2ª quebra no próximo bloco
+    if (state.lastBlock !== null && state.lastBlock !== block && state.segments.length > 0) {
+      pushBreakSegment(state);
+      state.lastBlock = block;
+    }
+    return;
+  }
+  emitBlockTransitionIfNeeded(block, state);
+  // <br> terminal dentro de um bloco já preenchido (<p>Texto<br></p>) é apenas sentinela visual do browser
+  if (block !== root && !hasFollowingContentInBlock(brNode, block, root)) {
+    state.lastBlock = block;
+    return;
+  }
+  pushBreakSegment(state);
   state.lastBlock = block;
 }
 
@@ -119,7 +213,7 @@ function walkEditableNode(node: Node, root: HTMLElement, state: SegmentCollector
     return;
   }
   if (node instanceof HTMLElement && node.tagName.toLowerCase() === 'br') {
-    pushBreakSegment(state);
+    appendBrSegment(node, root, state);
     return;
   }
   for (const child of Array.from(node.childNodes)) {
@@ -251,7 +345,10 @@ export function hasFieldChangedSinceSnapshot(
     return field.value !== snapshot.fullText;
   }
 
-  if (readContentEditableText(field) !== snapshot.fullText) {
+  if (
+    normalizeComparableText(readContentEditableText(field)) !==
+    normalizeComparableText(snapshot.fullText)
+  ) {
     return true;
   }
   if (snapshot.hasSelection && snapshot.savedRange) {

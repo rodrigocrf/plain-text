@@ -14,6 +14,7 @@ import {
 import { logSafe } from '@/shared/logger';
 
 const MAX_RETRY_AFTER_MS = 10_000;
+const MAX_REPORTED_RETRY_AFTER_MS = 120_000;
 const JITTER_MAX_MS = 250;
 
 export type FetchLike = typeof fetch;
@@ -24,6 +25,7 @@ export interface HttpRequestOptions {
   readonly signal: AbortSignal;
   readonly timeoutMs?: number;
   readonly maxRetries?: number;
+  readonly retryOnRateLimit?: boolean;
   readonly baseDelayMs?: number;
   readonly fetchImpl?: FetchLike;
   readonly sleepImpl?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -41,13 +43,16 @@ export function parseRetryAfterMs(headerValue: string | null): number | undefine
   }
   const seconds = Number(headerValue.trim());
   if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.min(Math.ceil(seconds * 1_000), MAX_RETRY_AFTER_MS);
+    return Math.min(Math.ceil(seconds * 1_000), MAX_REPORTED_RETRY_AFTER_MS);
   }
   return undefined;
 }
 
-function isRetryableStatus(status: number): boolean {
-  return status === 429 || (status >= 500 && status <= 599);
+function isRetryableStatus(status: number, retryOnRateLimit: boolean): boolean {
+  if (status === 429) {
+    return retryOnRateLimit;
+  }
+  return status >= 500 && status <= 599;
 }
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -74,7 +79,7 @@ function computeBackoffDelayMs(
   retryAfterMs?: number
 ): number {
   if (retryAfterMs !== undefined) {
-    return retryAfterMs;
+    return Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
   }
   const exponential = baseDelayMs * 2 ** attempt;
   const jitter = Math.floor(Math.random() * JITTER_MAX_MS);
@@ -161,6 +166,7 @@ async function waitRetryBackoff(
 function resolveRetryConfig(options: HttpRequestOptions): {
   readonly timeoutMs: number;
   readonly maxRetries: number;
+  readonly retryOnRateLimit: boolean;
   readonly baseDelayMs: number;
   readonly fetchImpl: FetchLike;
   readonly sleepImpl: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -168,6 +174,7 @@ function resolveRetryConfig(options: HttpRequestOptions): {
   return {
     timeoutMs: options.timeoutMs ?? REQUEST_TIMEOUT_MS,
     maxRetries: options.maxRetries ?? MAX_RETRY_ATTEMPTS,
+    retryOnRateLimit: options.retryOnRateLimit ?? true,
     baseDelayMs: options.baseDelayMs ?? RETRY_BASE_DELAY_MS,
     fetchImpl: options.fetchImpl ?? fetch,
     sleepImpl: options.sleepImpl ?? defaultSleep,
@@ -197,7 +204,7 @@ export async function fetchWithTimeoutAndRetry(
     }
 
     const res = attemptResult.value;
-    if (!isRetryableStatus(res.status) || attempt === cfg.maxRetries) {
+    if (!isRetryableStatus(res.status, cfg.retryOnRateLimit) || attempt === cfg.maxRetries) {
       return attemptResult;
     }
 

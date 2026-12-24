@@ -575,7 +575,8 @@ describe('field-detector e UI em Shadow DOM', () => {
     await vi.waitFor(() => {
       expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
     });
-    expect(badge.textContent).toBe('1');
+    expect(badge.textContent).toBe('1+');
+    expect(badge.getAttribute('data-badge-mode')).toBe('partial');
 
     // Usuário volta a digitar enquanto a 1ª pré-análise ainda está em voo
     textarea.value = 'Texto com corrije editado';
@@ -594,14 +595,15 @@ describe('field-detector e UI em Shadow DOM', () => {
     expect(badge.textContent).not.toBe('3');
     expect(popover.hidden).toBe(true);
 
-    // Após debounce do novo texto, preview faz skip com backoff e mantém o offline (1) sem exibir erro
+    // Após debounce do novo texto, preview faz skip com backoff e mantém contagem parcial (1+) sem abrir popover de erro
     await vi.waitFor(
       () => {
         expect(aiPreviewSpy).toHaveBeenCalledTimes(2);
       },
       { timeout: 1_500 }
     );
-    expect(badge.textContent).toBe('1');
+    expect(badge.textContent).toBe('1+');
+    expect(badge.getAttribute('data-badge-mode')).toBe('partial');
     expect(popover.hidden).toBe(true);
 
     cleanup();
@@ -901,10 +903,11 @@ describe('field-detector e UI em Shadow DOM', () => {
     const issueCard = requireHtmlElement(shadow, '[data-plain-text-issue-card="true"]');
 
     await vi.waitFor(() => {
-      expect(badge.textContent).toBe('1');
+      expect(badge.textContent).toBe('1+');
     });
+    expect(badge.getAttribute('data-badge-mode')).toBe('partial');
 
-    // 1 clique no ícone abre a caixa flutuante com a descrição local e aciona pré-análise por IA
+    // 1 clique no ícone abre a caixa flutuante com a descrição local, aviso de análise e aciona pré-análise por IA
     trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
     await vi.waitFor(() => {
       expect(issueCard.hidden).toBe(false);
@@ -912,10 +915,11 @@ describe('field-detector e UI em Shadow DOM', () => {
     expect(issueCard.getAttribute('data-mode')).toBe('summary');
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
     expect(issueCard.textContent).toContain('1 ajuste sugerido');
+    expect(issueCard.textContent).toContain('Pré-análise por IA em andamento');
     expect(issueCard.textContent).toContain('Possível erro de ortografia ou acentuação');
     expect(onRevision).not.toHaveBeenCalled();
 
-    // Quando a pré-análise por IA responde enquanto o resumo está aberto, atualiza a lista ao vivo
+    // Quando a pré-análise por IA responde enquanto o resumo está aberto, atualiza a lista ao vivo e fecha badge final
     resolveAiPreview?.({
       source: 'ai',
       issues: [
@@ -936,6 +940,8 @@ describe('field-detector e UI em Shadow DOM', () => {
     await vi.waitFor(() => {
       expect(issueCard.textContent).toContain('2 ajustes sugeridos');
     });
+    expect(badge.textContent).toBe('2');
+    expect(badge.getAttribute('data-badge-mode')).toBe('final');
     expect(issueCard.textContent).toContain('Trocar vírgula por ponto e vírgula');
     expect(issueCard.textContent).toContain('paralelos;');
     expect(issueCard.textContent).toContain('consequentemente');
@@ -1245,6 +1251,258 @@ describe('field-detector e UI em Shadow DOM', () => {
     expect(errorBadge.textContent).toBe('1');
     expect(cleanBadge.hidden).toBe(true);
     expect(trigger.getAttribute('data-clean')).toBeNull();
+
+    cleanup();
+  });
+
+  it('mantém paridade entre WhatsApp Web (Lexical com \\u200B/&nbsp;/<p><br></p>) e textarea, não descarta IA após mutação invisível e retenta ao clicar após falha transitória', async () => {
+    const lexical = document.createElement('div');
+    lexical.setAttribute('contenteditable', 'true');
+    lexical.setAttribute('data-lexical-editor', 'true');
+    mockVisibleRect(lexical);
+
+    const p1 = document.createElement('p');
+    const s1 = document.createElement('span');
+    s1.setAttribute('data-lexical-text', 'true');
+    s1.textContent = 'Olá\u00A0pessoal,';
+    p1.appendChild(s1);
+    const blankP = document.createElement('p');
+    blankP.appendChild(document.createElement('br'));
+    const p2 = document.createElement('p');
+    const s2 = document.createElement('span');
+    s2.setAttribute('data-lexical-text', 'true');
+    s2.textContent = 'Fazem seis meses com relatóios.';
+    p2.appendChild(s2);
+    lexical.append(p1, blankP, p2);
+    document.body.appendChild(lexical);
+
+    const expectedCanonical = 'Olá pessoal,\n\nFazem seis meses com relatóios.';
+    let resolveAi:
+      | ((res: {
+          readonly source: 'ai';
+          readonly issues: readonly { readonly start: number; readonly end: number }[];
+        }) => void)
+      | undefined;
+    let aiCallCount = 0;
+
+    const spellcheckSpy = vi.fn((text: string) => {
+      const relStart = text.indexOf('relatóios');
+      return Promise.resolve([{ start: relStart, end: relStart + 'relatóios'.length }]);
+    });
+    const aiPreviewSpy = vi.fn(() => {
+      aiCallCount += 1;
+      if (aiCallCount === 1) {
+        return Promise.resolve({
+          source: 'skipped' as const,
+          issues: [],
+          retryAfterMs: 3_500,
+        });
+      }
+      return new Promise<{
+        readonly source: 'ai';
+        readonly issues: readonly { readonly start: number; readonly end: number }[];
+      }>((resolve) => {
+        resolveAi = resolve;
+      });
+    });
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 15,
+      aiPreviewDebounceMs: 15,
+      spellcheckFetcher: spellcheckSpy,
+      aiPreviewFetcher: aiPreviewSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    lexical.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+
+    await vi.waitFor(() => {
+      expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(spellcheckSpy).toHaveBeenCalledWith(expectedCanonical);
+    expect(aiPreviewSpy).toHaveBeenCalledWith(expectedCanonical);
+    expect(badge.textContent).toBe('1+');
+    expect(badge.getAttribute('data-badge-mode')).toBe('partial');
+
+    // 1 clique no ícone após falha transitória dispara nova tentativa imediata sem precisar clicar fora/voltar
+    trigger.click();
+    await vi.waitFor(() => {
+      expect(aiPreviewSpy).toHaveBeenCalledTimes(2);
+    });
+
+    // Lexical insere um zero-width space (\u200B) durante a chamada da IA (ex.: autolink de URL)
+    s2.textContent = 'Fazem\u200B seis meses com relatóios.';
+
+    // Resposta da IA chega com 3 erros e NÃO deve ser descartada pela mutação invisível
+    const fazemStart = expectedCanonical.indexOf('Fazem');
+    const relStart = expectedCanonical.indexOf('relatóios');
+    resolveAi?.({
+      source: 'ai',
+      issues: [
+        { start: 0, end: 3 },
+        { start: fazemStart, end: fazemStart + 5 },
+        { start: relStart, end: relStart + 'relatóios'.length },
+      ],
+    });
+
+    await vi.waitFor(() => {
+      expect(badge.textContent).toBe('3');
+      expect(badge.getAttribute('data-badge-mode')).toBe('final');
+    });
+
+    cleanup();
+  });
+
+  it('usa o resultado do preview da IA como fonte única no duplo clique (0 chamadas extras) e restaura cache ao desfazer', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai chegar amanha';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const aiPreviewSpy = vi.fn(() =>
+      Promise.resolve({
+        source: 'ai' as const,
+        correctedText: 'Nós vamos chegar amanhã.',
+        issues: [
+          { start: 0, end: 3, suggestion: 'Nós' },
+          { start: 4, end: 7, suggestion: 'vamos' },
+          { start: 15, end: 21, suggestion: 'amanhã.' },
+        ],
+      })
+    );
+    const revisionSpy = vi.fn(() =>
+      Promise.resolve({
+        ok: true as const,
+        value: {
+          correctedText: 'Texto divergente que nunca deve ser chamado.',
+          correctionCount: 9,
+          providerId: 'gemini' as const,
+        },
+      })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 10,
+      spellcheckFetcher: () => Promise.resolve([]),
+      aiPreviewFetcher: aiPreviewSpy,
+      revisionFetcher: revisionSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const popover = requireHtmlElement(shadow, '[role="status"]');
+
+    await vi.waitFor(() => {
+      expect(badge.textContent).toBe('3');
+      expect(badge.getAttribute('data-badge-mode')).toBe('final');
+    });
+
+    // Duplo clique aplica diretamente o correctedText do preview em RAM sem chamar revisionFetcher
+    trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(trigger.getAttribute('data-state')).toBe('success');
+    });
+    expect(revisionSpy).not.toHaveBeenCalled();
+    expect(textarea.value).toBe('Nós vamos chegar amanhã.');
+    expect(popover.textContent).toContain('3 correções');
+
+    // Desfazer restaura o texto original e recupera o preview em RAM sem nova chamada de IA
+    const undoBtn = requireHtmlElement(shadow, '[data-action="undo"]');
+    undoBtn.click();
+    await vi.waitFor(() => {
+      expect(textarea.value).toBe('Nos vai chegar amanha');
+      expect(badge.textContent).toBe('3');
+    });
+    expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+
+    cleanup();
+  });
+
+  it('exibe badge de análise ("…") enquanto IA verifica texto sem erros locais e alerta no card quando preview sofre rate limit', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Aceito mas não concordo com você.';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    let resolveFirstAi:
+      | ((res: {
+          readonly source: 'skipped';
+          readonly issues: readonly [];
+          readonly skipReason: 'rate_limited';
+          readonly retryAfterMs: number;
+        }) => void)
+      | undefined;
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const aiPreviewSpy = vi.fn(
+      () =>
+        new Promise<{
+          readonly source: 'skipped';
+          readonly issues: readonly [];
+          readonly skipReason: 'rate_limited';
+          readonly retryAfterMs: number;
+        }>((resolve) => {
+          resolveFirstAi = resolve;
+        })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 10,
+      spellcheckFetcher: () => Promise.resolve([]),
+      aiPreviewFetcher: aiPreviewSpy,
+    });
+
+    const shadow = getOpenShadowRoot();
+    textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+    const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+    const issueCard = requireHtmlElement(shadow, '[data-plain-text-issue-card="true"]');
+
+    // Enquanto IA está pendente/em voo e local=0, exibe "…" em vez de fingir texto limpo
+    await vi.waitFor(() => {
+      expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(badge.hidden).toBe(false);
+    expect(badge.textContent).toBe('…');
+    expect(badge.getAttribute('data-badge-mode')).toBe('analyzing');
+
+    // Quando preview sofre rate limit com backoff longo (> limite de auto-retry), card exibe aviso claro
+    resolveFirstAi?.({
+      source: 'skipped',
+      issues: [],
+      skipReason: 'rate_limited',
+      retryAfterMs: 90_000,
+    });
+    await vi.waitFor(() => {
+      expect(badge.hidden).toBe(true);
+    });
+
+    trigger.click();
+    expect(issueCard.hidden).toBe(false);
+    const notice = requireHtmlElement(issueCard, '[data-plain-text-issue-notice="true"]');
+    expect(notice.getAttribute('data-variant')).toBe('warning');
+    expect(notice.textContent).toContain('pausa temporária');
 
     cleanup();
   });

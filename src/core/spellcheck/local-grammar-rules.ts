@@ -204,15 +204,41 @@ const AGREEMENT_RULES: readonly CaptureRule[] = [
   },
   {
     pattern:
-      /\b(?:houveram|haviam[ \t]+(?:muitos|muitas|v[aá]rios|v[aá]rias|pessoas|problemas|erros))\b/giu,
+      /\b(?:houveram|haviam[ \t]+(?:muitos|muitas|v[aá]rios|v[aá]rias|diversos|diversas|in[uú]meros|in[uú]meras|poucos|poucas|alguns|algumas|pessoas|problemas|erros|reuni[oõ]es|casos|d[uú]vidas|itens|motivos|op[cç][oõ]es|arquivos|mudan[cç]as|tarefas|planilhas))\b/giu,
     description:
       'O verbo "haver" no sentido de existir é impessoal e permanece sempre no singular ("houve", "havia").',
   },
   {
     pattern:
-      /\bfazem[ \t]+(?:\d+|dois|duas|tr[eê]s|quatro|cinco|muitos|v[aá]rios|alguns)[ \t]+(?:anos?|meses?|dias?|semanas?|horas?)\b/giu,
+      /\bfazem[ \t]+(?:\d+|meia|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|quinze|vinte|trinta|cem|muitos|muitas|v[aá]rios|v[aá]rias|alguns|algumas|poucos|poucas)[ \t]+(?:anos?|meses?|dias?|semanas?|horas?|minutos?|segundos?|d[eé]cadas?)\b/giu,
     description:
       'O verbo "fazer" indicando tempo decorrido é impessoal e fica sempre no singular ("faz").',
+  },
+  {
+    pattern:
+      /\b(meia)(?=[ \t]+(?:sobrecarregad[ao]|cansad[ao]|confus[ao]|nervos[ao]|preocupad[ao]|estranh[ao]|perdid[ao]|triste|chatead[ao]|ocupad[ao]|atrasad[ao]|sumid[ao]|doente|tont[ao]|devagar|lenta|r[aá]pida|dif[ií]cil|complicad[ao]|bagun[cç]ad[ao])\b)/giu,
+    captureGroup: 1,
+    description:
+      'Quando tem valor de advérbio ("um pouco"), "meio" é invariável e não vai para o feminino.',
+    suggest: (matched) => applyMatchingCase(matched, 'meio'),
+  },
+  {
+    pattern: /\bsegue[ \t]+anexo[ \t]+(as|os)\b/giu,
+    description:
+      'Verbo e adjetivo devem concordar em gênero e número com o substantivo seguinte ("seguem anexas/anexos").',
+    suggest: (matched, match) => {
+      const article = (match[1] ?? 'as').toLowerCase();
+      const target = article === 'as' ? 'seguem anexas as' : 'seguem anexos os';
+      return applyMatchingCase(matched, target);
+    },
+  },
+  {
+    pattern:
+      /\bimplic(?:a|am|ou|aram|ava|avam|ar|ar[aá]|aria|e|em)[ \t]+(em)(?=[ \t]+(?:um|uma|o|a|os|as|muitos|muitas|mais|menos|custos?|gastos?|mudan[cç]as?|investimentos?|riscos?|perdas?|atrasos?|problemas?)\b)/giu,
+    captureGroup: 1,
+    description:
+      'O verbo "implicar" no sentido de acarretar é transitivo direto e não exige a preposição "em".',
+    suggest: () => '',
   },
   {
     pattern: /\bagente[ \t]+(?:vai|foi|pode|tem|quer|precisa|est[aá]|fez|faz)\b/giu,
@@ -242,6 +268,140 @@ const MISSING_ACCENT_RULES: readonly CaptureRule[] = [
     captureGroup: 1,
     description: describeMissingAccentRule,
     suggest: suggestAccentedWord,
+  },
+];
+
+const HYPHEN_REFORM_SUGGESTIONS: Readonly<Record<string, string>> = {
+  'dia-a-dia': 'dia a dia',
+  'infra-estrutura': 'infraestrutura',
+  'infra-estruturas': 'infraestruturas',
+  'auto-avaliação': 'autoavaliação',
+  'auto-avaliações': 'autoavaliações',
+  'auto-estima': 'autoestima',
+  'auto-ajuda': 'autoajuda',
+  'auto-escola': 'autoescola',
+  'auto-escolas': 'autoescolas',
+  'auto-atendimento': 'autoatendimento',
+  'auto-conhecimento': 'autoconhecimento',
+  'auto-controle': 'autocontrole',
+  'auto-didata': 'autodidata',
+  'auto-didatas': 'autodidatas',
+  'auto-suficiente': 'autossuficiente',
+  'auto-suficientes': 'autossuficientes',
+  'auto-sustentável': 'autossustentável',
+  'extra-oficial': 'extraoficial',
+  'extra-oficiais': 'extraoficiais',
+  'contra-indicação': 'contraindicação',
+  'contra-indicações': 'contraindicações',
+  'semi-novo': 'seminovo',
+  'semi-novos': 'seminovos',
+  'semi-aberto': 'semiaberto',
+  'co-autor': 'coautor',
+  'co-autores': 'coautores',
+};
+
+const CRASE_AND_USAGE_RULES: readonly CaptureRule[] = [
+  {
+    pattern:
+      /(?<!\p{L})(à)(?=[ \t]+(?:partir|pedido|prazo|bordo|p[eé]|l[aá]pis|cavalo|fogo|g[aá]s|[oó]leo|vapor)(?!\p{L}))/giu,
+    captureGroup: 1,
+    description: 'Não ocorre crase antes de verbos ou de palavras masculinas.',
+    suggest: (matched) => applyMatchingCase(matched, 'a'),
+  },
+  {
+    pattern: /(?<!\p{L})(?:em[ \t]+rela[cç][aã]o|devido)[ \t]+(as)(?!\p{L})/giu,
+    captureGroup: 1,
+    description: 'Usa-se crase pela fusão da preposição "a" com o artigo feminino plural "as".',
+    suggest: (matched) => applyMatchingCase(matched, 'às'),
+  },
+  {
+    pattern: /(?<!\p{L})devido[ \t]+(a)(?=[ \t]+falta[ \t]+de(?!\p{L}))/giu,
+    captureGroup: 1,
+    description: 'Usa-se crase pela fusão da preposição "a" com o artigo feminino "a".',
+    suggest: (matched) => applyMatchingCase(matched, 'à'),
+  },
+  {
+    pattern: /(?<!\p{L})daqui[ \t]+(h[aá])(?!\p{L})/giu,
+    captureGroup: 1,
+    description: 'Para indicar tempo futuro ou distância, usa-se a preposição "a", e não "há".',
+    suggest: (matched) => applyMatchingCase(matched, 'a'),
+  },
+  {
+    pattern:
+      /(?<!\p{L})(?:o|um|este|esse|aquele|seu|meu|nosso)[ \t]+(por[ \t]+que)(?=[ \t]+(?:de|da|do|das|dos|disso|disto|daquilo)(?!\p{L})|[.,;:!?]|$)/giu,
+    captureGroup: 1,
+    description:
+      'Usa-se "porquê" (junto e com acento) quando substantivado (antecedido por artigo ou determinante).',
+    suggest: (matched) => applyMatchingCase(matched, 'porquê'),
+  },
+  {
+    pattern:
+      /(?<!\p{L})(?:um|o|este|esse|aquele|seu|meu|nosso)[ \t]+(mal)(?=[ \t]+(?:h[aá]bito|humor|sinal|exemplo|uso|neg[oó]cio|tempo|momento|servi[cç]o|atendimento|funcionamento|desempenho|resultado|comportamento|entendido|gosto|cheiro|jeito|car[aá]ter)(?!\p{L}))/giu,
+    captureGroup: 1,
+    description: 'Usa-se "mau" (adjetivo, contrário de "bom") para qualificar substantivos.',
+    suggest: (matched) => applyMatchingCase(matched, 'mau'),
+  },
+  {
+    pattern:
+      /(?<!\p{L})(aonde)(?=[ \t]+(?:[\p{L}]+[ \t]+){0,3}(?:fica|ficam|est[aá]|est[aã]o|mora|moram|trabalha|trabalham|permanece|permanecem)(?!\p{L}))/giu,
+    captureGroup: 1,
+    description: 'Usa-se "onde" para indicar lugar fixo ou permanência, sem ideia de movimento.',
+    suggest: (matched) => applyMatchingCase(matched, 'onde'),
+  },
+  {
+    pattern:
+      /(?<!\p{L})(se[cç][aã]o)(?=[ \t]+de[ \t]+(?:treinamento|reuni[aã]o|cinema|terapia|fisioterapia|fotos|perguntas|d[uú]vidas)(?!\p{L}))/giu,
+    captureGroup: 1,
+    description:
+      'Usa-se "sessão" para o período ou encontro de uma atividade; "seção" indica divisão ou setor.',
+    suggest: (matched) => applyMatchingCase(matched, 'sessão'),
+  },
+  {
+    pattern:
+      /(?<!\p{L})prefer(?:e|em|iu|iam|ia|ir|imos)[ \t]+[^.,;:!?\n]{1,35}?[ \t]+(do[ \t]+que)(?!\p{L})/giu,
+    captureGroup: 1,
+    description:
+      'O verbo "preferir" exige a preposição "a" ("preferir uma coisa a outra"), e não "do que".',
+  },
+  {
+    pattern:
+      /(?<!\p{L})assist(?:ir|e|em|iu|imos|iam|indo)[ \t]+(os?)(?=[ \t]+(?:v[ií]deos?|filmes?|jogos?|shows?|cursos?|eventos?|treinamentos?|debates?|epis[oó]dios?)(?!\p{L}))/giu,
+    captureGroup: 1,
+    description:
+      'O verbo "assistir" no sentido de ver ou presenciar exige a preposição "a" ("ao"/"aos").',
+    suggest: (matched) => applyMatchingCase(matched, matched.toLowerCase() === 'os' ? 'aos' : 'ao'),
+  },
+];
+
+const HYPHEN_AND_PROCLISIS_RULES: readonly CaptureRule[] = [
+  {
+    pattern:
+      /\b(dia-a-dia|infra-estruturas?|auto-avalia[cç][oõ]es|auto-avalia[cç][aã]o|auto-estima|auto-ajuda|auto-escolas?|auto-atendimento|auto-conhecimento|auto-controle|auto-didatas?|auto-suficientes?|auto-sustent[aá]vel|extra-oficia(?:l|is)|contra-indica[cç](?:[aã]o|[oõ]es)|semi-novos?|semi-aberto|co-autor(?:es)?)\b/giu,
+    captureGroup: 1,
+    description: (matched) =>
+      matched.toLowerCase() === 'dia-a-dia'
+        ? 'Pelo Acordo Ortográfico vigente, a locução "dia a dia" escreve-se sem hífen.'
+        : 'Pelo Acordo Ortográfico vigente, não se usa hífen neste composto.',
+    suggest: (matched) => {
+      const target = HYPHEN_REFORM_SUGGESTIONS[matched.toLowerCase()];
+      return target ? applyMatchingCase(matched, target) : undefined;
+    },
+  },
+  {
+    pattern:
+      /\b(?:n[aã]o|nunca|jamais|ningu[eé]m|que)[ \t]+([\p{L}]{3,}-(se|me|te|nos|lhe|lhes))\b/giu,
+    captureGroup: 1,
+    description:
+      'Palavra atrativa anterior (como pronome relativo ou palavra negativa) exige próclise.',
+    suggest: (matched) => {
+      const dashIdx = matched.lastIndexOf('-');
+      if (dashIdx <= 0) {
+        return undefined;
+      }
+      const verb = matched.slice(0, dashIdx);
+      const pronoun = matched.slice(dashIdx + 1);
+      return `${pronoun} ${verb}`;
+    },
   },
 ];
 
@@ -503,6 +663,8 @@ export function findLocalTypographyAndCaseIssues(
   collectRuleSpans(text, TYPOGRAPHY_RULES, excluded, issues);
   collectRuleSpans(text, AGREEMENT_RULES, excluded, issues);
   collectRuleSpans(text, MISSING_ACCENT_RULES, excluded, issues);
+  collectRuleSpans(text, CRASE_AND_USAGE_RULES, excluded, issues);
+  collectRuleSpans(text, HYPHEN_AND_PROCLISIS_RULES, excluded, issues);
   collectRuleSpans(text, COMMA_RULES, excluded, issues);
   collectLowercaseSentenceStarts(text, excluded, issues, options?.enforceSentenceStartCase);
 

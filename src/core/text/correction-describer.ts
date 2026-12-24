@@ -246,6 +246,19 @@ const SPECIFIC_WORD_PAIR_RULES: Readonly<Record<string, string>> = {
   'derrepente->de repente': 'A locução adverbial "de repente" escreve-se sempre separada.',
   'porisso->por isso': 'A expressão conclusiva "por isso" escreve-se sempre separada.',
   'apartir->a partir': 'A locução "a partir" escreve-se sempre separada.',
+  'meia->meio':
+    'Quando tem valor de advérbio ("um pouco"), "meio" é invariável e não varia em gênero.',
+  'seção->sessão':
+    'Usa-se "sessão" para o período ou encontro de uma atividade; "seção" indica divisão ou setor.',
+  'sessão->seção':
+    'Usa-se "seção" para divisão, departamento ou parte; "sessão" indica período ou encontro.',
+  'segue->seguem': 'O verbo "seguir" deve concordar em número com o sujeito no plural.',
+  'anexo->anexas':
+    'O adjetivo "anexo" concorda em gênero e número com o substantivo a que se refere.',
+  'anexo->anexos':
+    'O adjetivo "anexo" concorda em gênero e número com o substantivo a que se refere.',
+  'anexo->anexa':
+    'O adjetivo "anexo" concorda em gênero e número com o substantivo a que se refere.',
 };
 
 interface PunctuationParts {
@@ -656,10 +669,18 @@ function stripCedillaOnly(value: string): string {
   return value.replace(/[çÇ]/g, 'c');
 }
 
+function countDiacriticMarks(value: string): number {
+  const matches = value.normalize('NFD').match(COMBINING_MARKS_PATTERN);
+  return matches ? matches.length : 0;
+}
+
 function describeDiacriticChange(origCore: string, corrCore: string): string {
   const caseChanged = stripDiacritics(origCore) !== stripDiacritics(corrCore);
   if (caseChanged) {
     return 'A frase deve iniciar com letra maiúscula e a palavra exige acento gráfico pela regra de tonicidade.';
+  }
+  if (countDiacriticMarks(origCore) > countDiacriticMarks(corrCore)) {
+    return 'Esta palavra não leva acento gráfico conforme as regras atuais de acentuação do português.';
   }
   if (stripTildeOnly(origCore).toLowerCase() === stripTildeOnly(corrCore).toLowerCase()) {
     return 'Usa-se o til para indicar a nasalização da vogal conforme a norma ortográfica.';
@@ -668,6 +689,75 @@ function describeDiacriticChange(origCore: string, corrCore: string): string {
     return 'Usa-se cedilha ("ç") antes de "a", "o" ou "u" para representar o som de "s".';
   }
   return 'A palavra exige acento gráfico conforme as regras de acentuação tônica do português.';
+}
+
+const ENCLISIS_TO_PROCLISIS_PATTERN = /^([\p{L}]+)-(se|me|te|nos|lhe|lhes|o|a|os|as)$/iu;
+
+function isEnclisisToProclisis(origLower: string, corrLower: string): boolean {
+  const match = ENCLISIS_TO_PROCLISIS_PATTERN.exec(origLower);
+  if (!match?.[1] || !match[2]) {
+    return false;
+  }
+  return corrLower === `${match[2]} ${match[1]}`;
+}
+
+function isHyphenRemovalByOrthographicAgreement(origLower: string, corrLower: string): boolean {
+  if (!origLower.includes('-') || corrLower.includes('-')) {
+    return false;
+  }
+  return origLower.replace(/-/g, '') === corrLower || origLower.replace(/-/g, ' ') === corrLower;
+}
+
+const ASSISTIR_ARTICLES = new Set(['o', 'os']);
+const ASSISTIR_PREPOSED = new Set(['ao', 'aos']);
+const PREFERIR_PREPOSITIONS = new Set(['a', 'ao', 'à']);
+
+function isAssistirRegencyChange(origLower: string, corrLower: string, prevWord: string): boolean {
+  return (
+    prevWord.startsWith('assist') &&
+    ASSISTIR_ARTICLES.has(origLower) &&
+    ASSISTIR_PREPOSED.has(corrLower)
+  );
+}
+
+function describeContextualRegencyChange(
+  origLower: string,
+  corrLower: string,
+  context: CorrectionContext | undefined
+): string | null {
+  const prevWord = extractTrailingWord(context?.beforeOriginal).toLowerCase();
+  if (origLower === 'em' && corrLower.length === 0 && prevWord.startsWith('implic')) {
+    return 'O verbo "implicar" no sentido de acarretar é transitivo direto e não exige a preposição "em".';
+  }
+  if (isAssistirRegencyChange(origLower, corrLower, prevWord)) {
+    return 'O verbo "assistir" no sentido de ver ou presenciar exige a preposição "a" ("ao").';
+  }
+  if (origLower.startsWith('do que') && PREFERIR_PREPOSITIONS.has(corrLower)) {
+    return 'O verbo "preferir" exige a preposição "a" ("preferir uma coisa a outra"), e não "do que".';
+  }
+  return null;
+}
+
+function describeSpecialRuleMatch(
+  origLower: string,
+  corrLower: string,
+  context: CorrectionContext | undefined
+): string | null {
+  const regencyRule = describeContextualRegencyChange(origLower, corrLower, context);
+  if (regencyRule) {
+    return regencyRule;
+  }
+  const pairRule = SPECIFIC_WORD_PAIR_RULES[`${origLower}->${corrLower}`];
+  if (pairRule) {
+    return pairRule;
+  }
+  if (isEnclisisToProclisis(origLower, corrLower)) {
+    return 'Palavra atrativa anterior (como pronome relativo ou advérbio negativo) exige próclise.';
+  }
+  if (isHyphenRemovalByOrthographicAgreement(origLower, corrLower)) {
+    return 'Pelo Acordo Ortográfico vigente, esta palavra ou locução grafa-se sem hífen.';
+  }
+  return null;
 }
 
 function isSimplePluralChange(origLower: string, corrLower: string): boolean {
@@ -708,17 +798,18 @@ function describeCoreWordChange(
   corrCore: string,
   context: CorrectionContext | undefined
 ): string {
+  const origLower = origCore.toLowerCase();
+  const corrLower = corrCore.toLowerCase();
+  const specialRule = describeSpecialRuleMatch(origLower, corrLower, context);
+  if (specialRule) {
+    return specialRule;
+  }
+
   const edgeRule = describeEmptyEdgeWordChange(origCore, corrCore, context);
   if (edgeRule) {
     return edgeRule;
   }
 
-  const origLower = origCore.toLowerCase();
-  const corrLower = corrCore.toLowerCase();
-  const pairRule = SPECIFIC_WORD_PAIR_RULES[`${origLower}->${corrLower}`];
-  if (pairRule) {
-    return pairRule;
-  }
   if (origLower === corrLower) {
     return describeCaseChange(origCore, corrCore, context);
   }

@@ -6,6 +6,7 @@ import {
   type RevisionError,
 } from '@/core/errors/app-error';
 import { computeTextDiffHunks, type TextDiffHunk } from '@/core/text/text-diff-hunks';
+import { normalizeComparableText } from '@/core/text/text-normalization';
 import { logSafe } from '@/shared/logger';
 import type { EditableFieldElement } from '@/content/field-detector';
 import {
@@ -42,9 +43,7 @@ export function isManagedRichEditor(el: HTMLElement): boolean {
   );
 }
 
-export function normalizeComparableText(text: string): string {
-  return text.replace(/[\u200B\uFEFF]/g, '').replace(/\r\n/g, '\n');
-}
+export { normalizeComparableText };
 
 function tryExecCommand(doc: Document, command: string, value?: string): boolean {
   const execFn: unknown = Reflect.get(doc, 'execCommand');

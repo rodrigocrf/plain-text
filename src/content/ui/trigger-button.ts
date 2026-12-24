@@ -11,6 +11,8 @@ export const TRIGGER_SIZE_PX = 24;
 const OUTSIDE_GAP_PX = 6;
 const VIEWPORT_MARGIN_PX = 4;
 
+export type BadgeDisplayMode = 'final' | 'partial' | 'analyzing';
+
 const STATE_ARIA_LABELS: Readonly<Record<TriggerVisualState, string>> = {
   idle: 'Plain Text: 1 clique para ver ajustes, 2 cliques para revisar',
   loading: 'Plain Text: revisando texto...',
@@ -85,6 +87,8 @@ export class TriggerButton {
   private readonly cleanBadgeEl: HTMLSpanElement;
   private state: TriggerVisualState = 'idle';
   private issueCount = 0;
+  private badgeMode: BadgeDisplayMode = 'final';
+  private aiDegraded = false;
   private verifiedClean = false;
   private analyzing = false;
   private theme: UnderlineTheme = COLOR_VISION_THEMES.default;
@@ -246,8 +250,8 @@ export class TriggerButton {
 
   public setTheme(theme: UnderlineTheme): void {
     this.theme = theme;
-    this.badgeEl.style.backgroundColor = theme.badgeBg;
-    this.badgeEl.style.color = theme.badgeText;
+    this.badgeEl.style.setProperty('--pt-badge-bg', theme.badgeBg);
+    this.badgeEl.style.setProperty('--pt-badge-text', theme.badgeText);
     this.element.style.setProperty('--pt-clean-badge-bg', theme.cleanBadgeBg);
     this.element.style.setProperty('--pt-clean-badge-text', theme.cleanBadgeText);
     this.element.style.setProperty('--pt-clean-surface-bg', theme.cleanSurfaceBg);
@@ -263,21 +267,30 @@ export class TriggerButton {
     if (this.issueCount > 0) {
       this.verifiedClean = false;
     }
-    this.badgeEl.textContent = this.issueCount > 9 ? '9+' : String(this.issueCount);
     this.setTheme(theme);
     this.element.setAttribute('data-issue-count', String(this.issueCount));
-    this.syncBadgeVisibility();
+    this.syncBadgeContentAndVisibility();
+    this.syncAriaLabel();
+  }
+
+  public setBadgeMode(mode: BadgeDisplayMode, aiDegraded = false): void {
+    if (this.badgeMode === mode && this.aiDegraded === aiDegraded) {
+      return;
+    }
+    this.badgeMode = mode;
+    this.aiDegraded = aiDegraded;
+    this.syncBadgeContentAndVisibility();
     this.syncAriaLabel();
   }
 
   public setVerifiedClean(clean: boolean): void {
     const next = clean && this.issueCount === 0;
     if (this.verifiedClean === next) {
-      this.syncBadgeVisibility();
+      this.syncBadgeContentAndVisibility();
       return;
     }
     this.verifiedClean = next;
-    this.syncBadgeVisibility();
+    this.syncBadgeContentAndVisibility();
     this.syncAriaLabel();
   }
 
@@ -289,13 +302,44 @@ export class TriggerButton {
     return (
       this.verifiedClean &&
       this.issueCount === 0 &&
+      this.badgeMode === 'final' &&
       (this.state === 'success' || this.state === 'idle')
     );
   }
 
-  private syncBadgeVisibility(): void {
+  private resolveEffectiveBadgeMode(): BadgeDisplayMode {
+    if (this.badgeMode === 'analyzing' && this.issueCount === 0) {
+      return 'analyzing';
+    }
+    if (this.badgeMode === 'partial' && this.issueCount > 0) {
+      return 'partial';
+    }
+    return 'final';
+  }
+
+  private formatBadgeText(mode: BadgeDisplayMode): string {
+    if (mode === 'analyzing') {
+      return '…';
+    }
+    if (this.issueCount > 9) {
+      return '9+';
+    }
+    return mode === 'partial' ? `${String(this.issueCount)}+` : String(this.issueCount);
+  }
+
+  private syncBadgeContentAndVisibility(): void {
+    const effectiveMode = this.resolveEffectiveBadgeMode();
     const showClean = this.isCleanIndicatorActive();
-    this.badgeEl.hidden = this.state !== 'idle' || this.issueCount <= 0;
+    const showBadge =
+      this.state === 'idle' && (effectiveMode === 'analyzing' || this.issueCount > 0);
+    this.badgeEl.textContent = showBadge ? this.formatBadgeText(effectiveMode) : '';
+    this.badgeEl.setAttribute('data-badge-mode', effectiveMode);
+    if (this.aiDegraded && effectiveMode === 'partial') {
+      this.badgeEl.setAttribute('data-ai-degraded', 'true');
+    } else {
+      this.badgeEl.removeAttribute('data-ai-degraded');
+    }
+    this.badgeEl.hidden = !showBadge;
     this.cleanBadgeEl.hidden = !showClean;
     if (showClean) {
       this.element.setAttribute('data-clean', 'true');
@@ -304,16 +348,35 @@ export class TriggerButton {
     this.element.removeAttribute('data-clean');
   }
 
+  private syncBadgeVisibility(): void {
+    this.syncBadgeContentAndVisibility();
+  }
+
+  private buildIdleAriaLabel(): string {
+    const effectiveMode = this.resolveEffectiveBadgeMode();
+    if (effectiveMode === 'analyzing') {
+      return 'Plain Text: analisando texto com IA — 1 clique para ver detalhes, 2 cliques para corrigir';
+    }
+    if (this.issueCount > 0) {
+      const plural = this.issueCount === 1 ? 'possível ajuste' : 'possíveis ajustes';
+      if (effectiveMode === 'partial') {
+        const suffix = this.aiDegraded ? 'pré-análise por IA indisponível' : 'analisando com IA';
+        return `Plain Text: pelo menos ${String(this.issueCount)} ${plural} (${suffix}) — 1 clique para ver detalhes, 2 cliques para corrigir`;
+      }
+      return `Plain Text: ${String(this.issueCount)} ${plural} — 1 clique para ver detalhes, 2 cliques para corrigir`;
+    }
+    return STATE_ARIA_LABELS.idle;
+  }
+
   private syncAriaLabel(): void {
     let label = STATE_ARIA_LABELS[this.state];
-    if (this.state === 'idle' && this.issueCount > 0) {
-      const plural = this.issueCount === 1 ? 'possível ajuste' : 'possíveis ajustes';
-      label = `Plain Text: ${String(this.issueCount)} ${plural} — 1 clique para ver detalhes, 2 cliques para corrigir`;
-    } else if (this.isCleanIndicatorActive()) {
+    if (this.isCleanIndicatorActive()) {
       label =
         this.state === 'success'
           ? 'Plain Text: texto sem erros após a correção'
           : 'Plain Text: texto revisado sem erros';
+    } else if (this.state === 'idle') {
+      label = this.buildIdleAriaLabel();
     }
     this.element.setAttribute('aria-label', label);
     this.element.title = label;

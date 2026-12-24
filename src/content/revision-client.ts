@@ -9,6 +9,7 @@ import {
 import {
   MAX_ISSUE_DESCRIPTION_CHARS,
   MAX_ISSUE_SUGGESTION_CHARS,
+  MAX_TEXT_LENGTH_CHARS,
   PROTOCOL_VERSION,
   SUPPORTED_LANGUAGE,
   type ProviderId,
@@ -16,6 +17,7 @@ import {
 import type {
   ContentRuntimeRequest,
   PreviewRevisionSource,
+  PreviewSkipReason,
   SpellcheckWordSpan,
 } from '@/shared/messages';
 import {
@@ -35,7 +37,32 @@ export interface RevisionSuccessData {
 export interface AiPreviewResult {
   readonly source: PreviewRevisionSource;
   readonly issues: readonly SpellcheckWordSpan[];
+  readonly correctedText?: string;
+  readonly skipReason?: PreviewSkipReason;
   readonly retryAfterMs?: number;
+}
+
+const VALID_PREVIEW_SKIP_REASONS = new Set<string>([
+  'rate_limited',
+  'transient_error',
+  'unavailable',
+]);
+
+function parsePreviewSkipReason(value: unknown): PreviewSkipReason | undefined {
+  if (typeof value !== 'string' || !VALID_PREVIEW_SKIP_REASONS.has(value)) {
+    return undefined;
+  }
+  if (value === 'rate_limited' || value === 'transient_error' || value === 'unavailable') {
+    return value;
+  }
+  return undefined;
+}
+
+function parseOptionalCorrectedText(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > MAX_TEXT_LENGTH_CHARS * 2) {
+    return undefined;
+  }
+  return value;
 }
 
 const KNOWN_ERROR_CODES = new Set<string>([
@@ -247,6 +274,31 @@ export async function requestSpellcheck(text: string): Promise<readonly Spellche
   }
 }
 
+function parseAiPreviewResponse(raw: unknown): AiPreviewResult {
+  if (!isPlainRecord(raw) || raw['ok'] !== true) {
+    return { source: 'skipped', issues: [] };
+  }
+  const retryAfterMs =
+    typeof raw['retryAfterMs'] === 'number' && Number.isFinite(raw['retryAfterMs'])
+      ? raw['retryAfterMs']
+      : undefined;
+  if (raw['source'] === 'ai') {
+    const correctedText = parseOptionalCorrectedText(raw['correctedText']);
+    return {
+      source: 'ai',
+      issues: parseSpellcheckSpans(raw['issues']),
+      ...(correctedText !== undefined ? { correctedText } : {}),
+    };
+  }
+  const skipReason = parsePreviewSkipReason(raw['skipReason']);
+  return {
+    source: 'skipped',
+    issues: [],
+    ...(skipReason !== undefined ? { skipReason } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  };
+}
+
 export async function requestAiPreview(text: string): Promise<AiPreviewResult> {
   try {
     const raw = await sendRuntimeRequest({
@@ -256,19 +308,7 @@ export async function requestAiPreview(text: string): Promise<AiPreviewResult> {
       text,
       language: SUPPORTED_LANGUAGE,
     });
-    if (!isPlainRecord(raw) || raw['ok'] !== true) {
-      return { source: 'skipped', issues: [] };
-    }
-    const source: PreviewRevisionSource = raw['source'] === 'ai' ? 'ai' : 'skipped';
-    const retryAfterMs =
-      typeof raw['retryAfterMs'] === 'number' && Number.isFinite(raw['retryAfterMs'])
-        ? raw['retryAfterMs']
-        : undefined;
-    return {
-      source,
-      issues: source === 'ai' ? parseSpellcheckSpans(raw['issues']) : [],
-      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-    };
+    return parseAiPreviewResponse(raw);
   } catch {
     return { source: 'skipped', issues: [] };
   }

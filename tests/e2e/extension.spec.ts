@@ -803,4 +803,105 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
       'Deve haver vírgula antes de "mas" porque, neste caso, indica oposição.'
     );
   });
+
+  test('sinaliza contagem parcial (N+) enquanto IA analisa, aplica da fonte única sem nova rede e alerta no card em caso de rate limit', async ({
+    context,
+    extensionId,
+    fixtureUrl,
+  }) => {
+    let previewCalls = 0;
+    let releaseFirstPreview: (() => void) | undefined;
+    let simulateRateLimit = false;
+    let lastRequestSchemaRequired: string[] | undefined;
+
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      const url = route.request().url();
+      if (url.endsWith('/v1beta/models')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      previewCalls += 1;
+      const postData = route.request().postData() ?? '{}';
+      try {
+        const parsed = JSON.parse(postData) as {
+          generationConfig?: { responseSchema?: { required?: string[] } };
+        };
+        lastRequestSchemaRequired = parsed.generationConfig?.responseSchema?.required;
+      } catch {
+        lastRequestSchemaRequired = undefined;
+      }
+
+      if (simulateRateLimit) {
+        await route.fulfill({
+          status: 429,
+          headers: { 'Retry-After': '90' },
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED' } }),
+        });
+        return;
+      }
+
+      await new Promise<void>((resolve) => {
+        releaseFirstPreview = resolve;
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: buildGeminiSuccessResponse(
+          'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
+        ),
+      });
+    });
+
+    await configureExtensionViaOptionsPage(context, extensionId);
+
+    const page = await context.newPage();
+    await page.goto(fixtureUrl);
+
+    const textarea = page.locator('#plain-textarea');
+    const trigger = getShadowTrigger(page);
+    const badge = page.locator('plain-text-host >> [data-plain-text-badge="true"]');
+    const popover = getShadowPopover(page);
+    const issueCard = page.locator('plain-text-host >> [data-plain-text-issue-card="true"]');
+
+    await textarea.click();
+    await textarea.fill(
+      'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.'
+    );
+
+    // Enquanto o Gemini ainda está respondendo, o badge exibe contagem parcial "1+" (nunca "1" fechado)
+    await expect(badge).toHaveText('1+', { timeout: 6_000 });
+    await expect(badge).toHaveAttribute('data-badge-mode', 'partial');
+    await expect.poll(() => previewCalls, { timeout: 6_000 }).toBe(1);
+    expect(lastRequestSchemaRequired).toEqual(['correctedText']);
+
+    // Libera a resposta da IA -> badge fecha em "3" exato
+    releaseFirstPreview?.();
+    await expect(badge).toHaveText('3', { timeout: 6_000 });
+    await expect(badge).toHaveAttribute('data-badge-mode', 'final');
+
+    // Duplo clique aplica instantaneamente do cache em RAM (fonte única) sem nova chamada HTTP
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(popover).toContainText('3 correções');
+    expect(previewCalls).toBe(1);
+
+    // Novo texto com preview sofrendo HTTP 429 (rate limit longo) -> badge fica parcial e card avisa claramente
+    simulateRateLimit = true;
+    await textarea.fill('Texto com corrije aguardando revisao completa.');
+    await expect.poll(() => previewCalls, { timeout: 6_000 }).toBeGreaterThanOrEqual(2);
+    await expect(badge).toHaveAttribute('data-badge-mode', 'partial');
+
+    await trigger.click();
+    await expect(issueCard).toBeVisible();
+    const notice = issueCard.locator('[data-plain-text-issue-notice="true"]');
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('data-variant', 'warning');
+    await expect(notice).toContainText('pausa temporária');
+  });
 });
