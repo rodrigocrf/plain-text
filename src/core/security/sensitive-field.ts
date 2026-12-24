@@ -134,6 +134,16 @@ function hasSensitiveAttributeValue(attributes: readonly string[]): boolean {
   });
 }
 
+function isSpellcheckBlockedForField(descriptor: FieldDescriptor): boolean {
+  // Em <input> de linha única, spellcheck="false" sinaliza identificadores/códigos técnicos;
+  // em <textarea> e contenteditable multilinha (ex.: Google Tradutor, DeepL, ProseMirror),
+  // sites desativam o corretor nativo para evitar conflito visual em múltiplos idiomas.
+  return (
+    descriptor.tagName.toLowerCase() === 'input' &&
+    descriptor.spellcheck?.trim().toLowerCase() === 'false'
+  );
+}
+
 function checkContextBlockReason(descriptor: FieldDescriptor): FieldBlockReason | null {
   if (descriptor.disabled || descriptor.readOnly || descriptor.ariaReadOnly) {
     return 'DISABLED_OR_READONLY';
@@ -144,14 +154,14 @@ function checkContextBlockReason(descriptor: FieldDescriptor): FieldBlockReason 
   if (descriptor.hasOptOutAttribute) {
     return 'EXPLICIT_OPT_OUT';
   }
-  if (descriptor.spellcheck?.trim().toLowerCase() === 'false') {
-    return 'SPELLCHECK_DISABLED';
-  }
   if (descriptor.isInsideCodeEditor) {
     return 'CODE_EDITOR';
   }
   if (descriptor.isInsideCanvasEditor) {
     return 'CANVAS_EDITOR';
+  }
+  if (isSpellcheckBlockedForField(descriptor)) {
+    return 'SPELLCHECK_DISABLED';
   }
   return null;
 }

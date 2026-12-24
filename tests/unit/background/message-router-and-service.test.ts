@@ -115,6 +115,23 @@ describe('messages, message-router e revision-service', () => {
       )
     ).toBeNull();
 
+    // about:blank top-level ou iframe sandboxed (origin: 'null') permanece bloqueado (fail-closed)
+    expect(
+      await routeRuntimeMessage(
+        { type: 'OPEN_OPTIONS', protocolVersion: PROTOCOL_VERSION, requestId: 'r-about-null' },
+        { id: RUNTIME_ID, url: 'about:blank', origin: 'null', tab: { id: 1 } },
+        deps
+      )
+    ).toBeNull();
+
+    // Subframe same-origin about:blank (ex.: TinyMCE/CKEditor 4) com origin HTTPS confiável é aceito
+    const iframeRes = await routeRuntimeMessage(
+      { type: 'GET_PUBLIC_CONFIG', protocolVersion: PROTOCOL_VERSION, requestId: 'r-about-https' },
+      { id: RUNTIME_ID, url: 'about:blank', origin: 'https://cms.exemplo.com', tab: { id: 1 } },
+      deps
+    );
+    expect(iframeRes?.ok).toBe(true);
+
     const response = await routeRuntimeMessage(
       { type: 'OPEN_OPTIONS', protocolVersion: PROTOCOL_VERSION, requestId: 'r3' },
       trustedContentSender(),

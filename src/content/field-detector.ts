@@ -6,7 +6,22 @@ import {
 
 export const SHADOW_HOST_TAG = 'plain-text-host';
 
-const CODE_EDITOR_SELECTOR = '.cm-editor, .monaco-editor, .ace_editor, code, pre';
+const CODE_EDITOR_SELECTOR = [
+  '.cm-editor',
+  '.cm-content',
+  '.CodeMirror',
+  '.monaco-editor',
+  '.ace_editor',
+  '.xterm',
+  '.xterm-helper-textarea',
+  '.prism-editor',
+  '.jp-CodeCell',
+  '[data-code-editor="true"]',
+  '[data-testid="codemirror-editor"]',
+  '[data-mode-id]',
+  'code',
+  'pre',
+].join(', ');
 const CANVAS_EDITOR_SELECTOR =
   'canvas, .kix-appview-editor, .docs-texteventtarget-iframe, .kix-canvas-tile-content, [data-canvas-editor="true"]';
 const OPT_OUT_SELECTOR = '[data-no-proofread], [data-1p-ignore], [data-lpignore="true"]';
@@ -151,6 +166,27 @@ function resolveEffectiveSpellcheck(el: HTMLElement): string | null {
   return explicit ?? null;
 }
 
+function resolveEffectivePageOrigin(doc: Document): {
+  readonly protocol: string;
+  readonly hostname: string;
+} {
+  const win = doc.defaultView;
+  const protocol = win?.location.protocol ?? '';
+  const hostname = win?.location.hostname ?? '';
+  if (protocol !== 'about:' || !win || win === win.top) {
+    return { protocol, hostname };
+  }
+  try {
+    const parentLoc = win.parent.location;
+    return {
+      protocol: parentLoc.protocol,
+      hostname: parentLoc.hostname,
+    };
+  } catch {
+    return { protocol, hostname };
+  }
+}
+
 function extractFieldDescriptor(
   el: EditableFieldElement,
   options: FieldDetectionOptions
@@ -161,7 +197,7 @@ function extractFieldDescriptor(
   const isFormField = isInputOrTextarea(el);
   const disabled = isFormField ? el.disabled : false;
   const readOnly = isFormField ? el.readOnly : false;
-  const loc = el.ownerDocument.defaultView?.location;
+  const origin = resolveEffectivePageOrigin(el.ownerDocument);
 
   return {
     tagName,
@@ -178,8 +214,8 @@ function extractFieldDescriptor(
     isInsideCodeEditor: el.closest(CODE_EDITOR_SELECTOR) !== null,
     isInsideCanvasEditor: isCanvasEditorContext(el),
     inspectableAttributes: collectInspectableAttributes(el),
-    pageProtocol: loc?.protocol ?? '',
-    pageHostname: loc?.hostname ?? '',
+    pageProtocol: origin.protocol,
+    pageHostname: origin.hostname,
     allowLocalhostHttp: options.allowLocalhostHttp === true,
   };
 }

@@ -36,6 +36,37 @@
       .editable-box {
         min-height: 70px;
       }
+      .keep-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.45);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 900;
+      }
+      .keep-backdrop[hidden] {
+        display: none;
+      }
+      .keep-card {
+        width: 440px;
+        background: #ffffff;
+        border-radius: 10px;
+        padding: 16px;
+        box-shadow: 0 12px 32px rgba(15, 23, 42, 0.25);
+      }
+      dialog#native-dialog {
+        width: 440px;
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        padding: 16px;
+      }
+      iframe#tinymce-iframe {
+        width: 100%;
+        height: 110px;
+        border: 1px solid #94a3b8;
+        border-radius: 6px;
+      }
     </style>
   </head>
   <body>
@@ -74,12 +105,83 @@ Eles gosta muito de cafe</textarea>
 
     <hr />
 
+    <h2>Tradutores, modais e editores populares da web</h2>
+
+    <label>
+      Google Tradutor simulado (textarea spellcheck="false")
+      <textarea
+        id="gtranslate-textarea"
+        class="er8xn"
+        aria-label="Texto de origem"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        role="combobox"
+      >
+Nos vai traduzir amanha</textarea>
+    </label>
+
+    <div>
+      <p>DeepL simulado (&lt;d-textarea&gt; com contenteditable spellcheck="false")</p>
+      <!-- prettier-ignore -->
+      <d-textarea data-testid="translator-source-input" data-translator-slot="source"><div id="deepl-editable" class="editable-box" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false" writingsuggestions="false" data-content="true" data-gramm="false" data-enable-grammarly="false"><p _d-id="4">Eles gosta de traduzir rapido</p></div></d-textarea>
+    </div>
+
+    <div>
+      <p>Google Keep simulado (modal com click-outside em window/document capture e bubble)</p>
+      <button id="open-keep-modal-btn" type="button">Abrir nota estilo Google Keep</button>
+      <div id="keep-modal" class="keep-backdrop" role="dialog" aria-modal="true" hidden>
+        <div id="keep-note-card" class="keep-card">
+          <div
+            id="keep-note-body"
+            class="editable-box"
+            contenteditable="true"
+            role="textbox"
+            aria-multiline="true"
+            aria-label="Nota"
+          >
+            Lembrar que nos vai enviar o relatorio amanha
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <p>HTML5 &lt;dialog&gt;.showModal() (Top Layer nativo)</p>
+      <button id="open-native-dialog-btn" type="button">Abrir dialog nativo</button>
+      <dialog id="native-dialog">
+        <p>Modal nativo Top Layer</p>
+        <textarea id="dialog-textarea">Nos vai revisar no dialog</textarea>
+      </dialog>
+    </div>
+
+    <div>
+      <p>ProseMirror / ChatGPT / Claude / Jira (spellcheck="false")</p>
+      <!-- prettier-ignore -->
+      <div id="prosemirror-editable" class="editable-box ProseMirror" contenteditable="true" role="textbox" spellcheck="false"><p>Nos vai testar o prosemirror</p></div>
+    </div>
+
+    <div>
+      <p>CKEditor 5 simulado (.ck-editor__editable)</p>
+      <!-- prettier-ignore -->
+      <div id="ckeditor-editable" class="editable-box ck ck-content ck-editor__editable" contenteditable="true" role="textbox"><p>Nos vai testar o ckeditor</p></div>
+    </div>
+
+    <div>
+      <p>TinyMCE / CKEditor 4 em iframe about:blank same-origin</p>
+      <iframe id="tinymce-iframe" title="TinyMCE simulado"></iframe>
+    </div>
+
+    <hr />
+
     <h2>Campos sensíveis e editores não suportados (sempre bloqueados)</h2>
     <input id="pwd-input" type="password" value="segredo123" />
     <input id="email-input" type="email" value="usuario@exemplo.com.br" />
     <input id="cc-input" type="text" autocomplete="cc-number" value="4111 1111 1111 1111" />
     <input id="otp-input" type="text" autocomplete="one-time-code" value="123456" />
     <input id="cpf-input" type="text" name="cpf" value="000.000.000-00" />
+    <input id="tech-code-input" type="text" spellcheck="false" value="SKU-9988-BR" />
 
     <div class="kix-appview-editor">
       <div id="gdocs-editable" class="editable-box" contenteditable="true">
@@ -89,6 +191,14 @@ Eles gosta muito de cafe</textarea>
 
     <div class="monaco-editor">
       <textarea id="monaco-textarea">const codigo = 'nao revisar';</textarea>
+    </div>
+
+    <div class="CodeMirror">
+      <textarea id="codemirror-textarea" spellcheck="false">const cm = true;</textarea>
+    </div>
+
+    <div class="xterm">
+      <textarea id="xterm-textarea" class="xterm-helper-textarea" spellcheck="false"></textarea>
     </div>
 
     <script>
@@ -125,6 +235,78 @@ Eles gosta muito de cafe</textarea>
             reconcileLexicalText(pasted);
           }
         });
+      }
+
+      // Simula reconciliação do DeepL (<d-textarea>) com <p _d-id>
+      const deeplRoot = document.getElementById('deepl-editable');
+      if (deeplRoot) {
+        const reconcileDeepL = (text) => {
+          const p = document.createElement('p');
+          p.setAttribute('_d-id', '4');
+          p.textContent = text;
+          deeplRoot.replaceChildren(p);
+        };
+        deeplRoot.addEventListener('input', () => {
+          reconcileDeepL(deeplRoot.textContent ?? '');
+        });
+        deeplRoot.addEventListener('paste', (event) => {
+          const pasted = event.clipboardData?.getData('text/plain');
+          if (typeof pasted === 'string') {
+            event.preventDefault();
+            reconcileDeepL(pasted);
+          }
+        });
+      }
+
+      // Simula Google Keep: modal fecha se qualquer pointerdown/mousedown/mouseup/click cair fora do card
+      // (registrado em window capture, document capture E document bubble para validar o shield de document_start)
+      const openKeepBtn = document.getElementById('open-keep-modal-btn');
+      const keepModal = document.getElementById('keep-modal');
+      const keepCard = document.getElementById('keep-note-card');
+      if (openKeepBtn && keepModal && keepCard) {
+        openKeepBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          keepModal.hidden = false;
+        });
+        const closeKeepOnOutside = (event) => {
+          if (keepModal.hidden) {
+            return;
+          }
+          if (!(event.target instanceof Node) || !keepCard.contains(event.target)) {
+            keepModal.hidden = true;
+            keepModal.setAttribute('data-closed-by-outside', event.type);
+          }
+        };
+        for (const evType of ['pointerdown', 'mousedown', 'mouseup', 'click']) {
+          window.addEventListener(evType, closeKeepOnOutside, true);
+          document.addEventListener(evType, closeKeepOnOutside, true);
+          document.addEventListener(evType, closeKeepOnOutside, false);
+        }
+      }
+
+      // Simula HTML5 <dialog>.showModal() (Top Layer)
+      const openDialogBtn = document.getElementById('open-native-dialog-btn');
+      const nativeDialog = document.getElementById('native-dialog');
+      if (openDialogBtn && nativeDialog && typeof nativeDialog.showModal === 'function') {
+        openDialogBtn.addEventListener('click', () => {
+          nativeDialog.showModal();
+        });
+      }
+
+      // Inicializa iframe about:blank estilo TinyMCE (<body class="mce-content-body" contenteditable="true">)
+      const tinymceIframe = document.getElementById('tinymce-iframe');
+      if (tinymceIframe && tinymceIframe.contentDocument && tinymceIframe.contentDocument.body) {
+        const body = tinymceIframe.contentDocument.body;
+        body.id = 'tinymce';
+        body.className = 'mce-content-body';
+        body.setAttribute('contenteditable', 'true');
+        body.setAttribute('spellcheck', 'false');
+        body.style.margin = '8px';
+        body.style.minHeight = '80px';
+        body.style.fontFamily = 'system-ui, sans-serif';
+        const p = tinymceIframe.contentDocument.createElement('p');
+        p.textContent = 'Nos vai testar o tinymce';
+        body.replaceChildren(p);
       }
     </script>
   </body>

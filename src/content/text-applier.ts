@@ -11,6 +11,7 @@ import { logSafe } from '@/shared/logger';
 import type { EditableFieldElement } from '@/content/field-detector';
 import {
   collectEditableSegments,
+  getSelectionForNode,
   isFormTextControl,
   locateEditableTextPosition,
   readContentEditableText,
@@ -24,10 +25,28 @@ import {
 // Apenas marcações reais de formatação inline (nunca wrappers estruturais como <p>/<span>/<div>)
 const RICH_INLINE_SELECTOR = 'b, strong, i, em, u, s, a, mark';
 
-const MANAGED_EDITOR_SELF_SELECTOR =
-  '[data-lexical-editor="true"], [data-slate-editor="true"], .ProseMirror, .ql-editor, .public-DraftEditor-content';
-const MANAGED_EDITOR_DESCENDANT_SELECTOR =
-  '[data-lexical-text="true"], [data-contents="true"], [data-slate-node], [data-content-editable-leaf="true"]';
+const MANAGED_EDITOR_SELF_SELECTOR = [
+  '[data-lexical-editor="true"]',
+  '[data-slate-editor="true"]',
+  '.ProseMirror',
+  '.ql-editor',
+  '.public-DraftEditor-content',
+  '[data-content-editable-leaf="true"]',
+  '.ck-editor__editable',
+  '.fr-element',
+  'trix-editor',
+  '.block-editor-rich-text__editable',
+  'd-textarea [contenteditable="true"]',
+].join(', ');
+
+const MANAGED_EDITOR_DESCENDANT_SELECTOR = [
+  '[data-lexical-text="true"]',
+  '[data-contents="true"]',
+  '[data-slate-node]',
+  '[data-slate-string="true"]',
+  '[data-content-editable-leaf="true"]',
+  '[_d-id]',
+].join(', ');
 
 const SELECTION_SYNC_TIMEOUT_MS = 35;
 const EDITOR_RECONCILE_DELAY_MS = 16;
@@ -191,7 +210,7 @@ export function applyToFormField(
 }
 
 function selectRangeInWindow(root: HTMLElement, range: Range): Selection | null {
-  const selection = root.ownerDocument.defaultView?.getSelection();
+  const selection = getSelectionForNode(root);
   if (!selection) {
     return null;
   }
@@ -313,7 +332,7 @@ function replaceRangeSafely(root: HTMLElement, range: Range, text: string): bool
     const textNode = root.ownerDocument.createTextNode(text);
     range.insertNode(textNode);
 
-    const selection = root.ownerDocument.defaultView?.getSelection();
+    const selection = getSelectionForNode(root);
     if (selection) {
       const collapsed = root.ownerDocument.createRange();
       collapsed.setStart(textNode, textNode.data.length);

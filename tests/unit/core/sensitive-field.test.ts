@@ -187,9 +187,43 @@ describe('evaluateFieldEligibility', () => {
       allowed: false,
       reason: 'EXPLICIT_OPT_OUT',
     });
-    expect(evaluateFieldEligibility(buildDescriptor({ spellcheck: 'false' }))).toEqual({
+    expect(
+      evaluateFieldEligibility(
+        buildDescriptor({ tagName: 'input', inputType: 'text', spellcheck: 'false' })
+      )
+    ).toEqual({
       allowed: false,
       reason: 'SPELLCHECK_DISABLED',
+    });
+    expect(
+      evaluateFieldEligibility(
+        buildDescriptor({ tagName: 'input', inputType: 'search', spellcheck: 'false' })
+      )
+    ).toEqual({
+      allowed: false,
+      reason: 'SPELLCHECK_DISABLED',
+    });
+    // Áreas multilinha não-código (ex.: Google Tradutor, DeepL, ProseMirror) são permitidas mesmo com spellcheck="false"
+    expect(
+      evaluateFieldEligibility(buildDescriptor({ tagName: 'textarea', spellcheck: 'false' }))
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateFieldEligibility(
+        buildDescriptor({
+          tagName: 'div',
+          isContentEditable: true,
+          contentEditableAttr: 'true',
+          spellcheck: 'false',
+        })
+      )
+    ).toEqual({ allowed: true });
+    expect(
+      evaluateFieldEligibility(
+        buildDescriptor({ tagName: 'textarea', spellcheck: 'false', isInsideCodeEditor: true })
+      )
+    ).toEqual({
+      allowed: false,
+      reason: 'CODE_EDITOR',
     });
     expect(evaluateFieldEligibility(buildDescriptor({ isInsideCodeEditor: true }))).toEqual({
       allowed: false,

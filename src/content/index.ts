@@ -65,6 +65,7 @@ import {
   TriggerButton,
   type BadgeDisplayMode,
 } from '@/content/ui/trigger-button';
+import { attachUiEventShield } from '@/content/ui/ui-event-shield';
 import { UnderlineOverlay } from '@/content/ui/underline-overlay';
 
 const ONBOARDING_STORAGE_KEY = 'hasSeenOnboardingTooltip';
@@ -488,6 +489,7 @@ class FieldUiController {
   private readonly issueCard: IssuePreviewCard;
   private readonly resizeObserver: ResizeObserver | null;
   private readonly contentMutationObserver: MutationObserver | null;
+  private detachUiShield: (() => void) | null = null;
 
   private activeField: EditableFieldElement | null = null;
   private hasSeenTooltip = false;
@@ -725,6 +727,9 @@ class FieldUiController {
 
   public start(): () => void {
     void this.loadOnboardingState();
+    this.detachUiShield = attachUiEventShield(this.win, (event) => {
+      this.shadowHost.forwardShieldedMouseEvent(event);
+    });
     this.doc.addEventListener('focusin', this.handleFocusIn, true);
     this.doc.addEventListener('focusout', this.handleFocusOut, true);
     this.doc.addEventListener('input', this.handleUserInput, true);
@@ -1198,6 +1203,7 @@ class FieldUiController {
     this.clearCorrectionHighlights();
     this.activeField = null;
     this.lastObservedFieldText = '';
+    this.shadowHost.ensureMounted(null);
     this.triggerButton.hide();
     this.triggerButton.setState('idle');
     this.triggerButton.setDescribedBy(null);
@@ -1724,7 +1730,7 @@ class FieldUiController {
       return;
     }
 
-    this.shadowHost.ensureMounted();
+    this.shadowHost.ensureMounted(this.activeField);
     const rect = this.activeField.getBoundingClientRect();
     const coords = computeTriggerCoords(rect, this.win.innerWidth, this.win.innerHeight);
     if (!coords) {
@@ -2216,6 +2222,8 @@ class FieldUiController {
     this.win.removeEventListener('scroll', this.handleViewportChange, true);
     this.win.removeEventListener('resize', this.handleViewportChange);
     getChromeStorageOnChanged()?.removeListener(this.handleStorageChanged);
+    this.detachUiShield?.();
+    this.detachUiShield = null;
     this.shadowHost.destroy();
   }
 }

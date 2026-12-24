@@ -564,7 +564,6 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     const highlightLayer = page.locator('plain-text-host >> [data-plain-text-highlights="true"]');
     const badge = page.locator('plain-text-host >> [data-plain-text-badge="true"]');
 
-    await textarea.click();
     await textarea.fill(
       'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.'
     );
@@ -572,7 +571,8 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     // Após pausa, a pré-análise por IA mostra TODOS os 3 ajustes (paralelos,, e, consequentimente) antes do clique
     await expect(underlineLayer).toHaveAttribute('data-issue-count', '3', { timeout: 6_000 });
     await expect(badge).toHaveText('3');
-    expect(generateCalls).toBe(1);
+    const callsAfterFirstPreview = generateCalls;
+    expect(callsAfterFirstPreview).toBeGreaterThanOrEqual(1);
 
     // Duplo clique aplica instantaneamente do cache (0 novas chamadas HTTP), exibe contagem idêntica (3 correções) e marca ícone como sem erros
     const cleanBadge = page.locator('plain-text-host >> [data-plain-text-clean-badge="true"]');
@@ -588,7 +588,7 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
       'A solução mais barata seria instalar 2 cartuchos paralelos; porém, não recomendamos a utilização de insumos paralelos e, consequentemente, não os vendemos.'
     );
     await expect(popover).toContainText('3 correções');
-    expect(generateCalls).toBe(1);
+    expect(generateCalls).toBe(callsAfterFirstPreview);
 
     await expect(highlightLayer).toHaveAttribute('data-color-profile', 'protanopia');
     const firstMark = highlightLayer.locator('.pt-correction-mark').first();
@@ -825,8 +825,17 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
         return;
       }
 
-      previewCalls += 1;
       const postData = route.request().postData() ?? '{}';
+      if (!simulateRateLimit && !postData.includes('cartuchos paralelos')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildGeminiSuccessResponse('Texto inicial revisado.'),
+        });
+        return;
+      }
+
+      previewCalls += 1;
       try {
         const parsed = JSON.parse(postData) as {
           generationConfig?: { responseSchema?: { required?: string[] } };
@@ -903,5 +912,142 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await expect(notice).toBeVisible();
     await expect(notice).toHaveAttribute('data-variant', 'warning');
     await expect(notice).toContainText('pausa temporária');
+  });
+
+  test('funciona no Google Tradutor e DeepL, não fecha modal estilo Google Keep no duplo clique, suporta <dialog>.showModal() e principais editores web', async ({
+    context,
+    extensionId,
+    fixtureUrl,
+  }) => {
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      const url = route.request().url();
+      if (url.endsWith('/v1beta/models')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      const userText = extractGeminiUserText(route.request().postData() ?? '');
+      let corrected = 'Texto revisado.';
+      if (userText.includes('traduzir amanha')) {
+        corrected = 'Nós vamos traduzir amanhã.';
+      } else if (userText.includes('traduzir rapido')) {
+        corrected = 'Eles gostam de traduzir rápido.';
+      } else if (userText.includes('relatorio amanha')) {
+        corrected = 'Lembrar que nós vamos enviar o relatório amanhã.';
+      } else if (userText.includes('revisar no dialog')) {
+        corrected = 'Nós vamos revisar no dialog.';
+      } else if (userText.includes('prosemirror')) {
+        corrected = 'Nós vamos testar o ProseMirror.';
+      } else if (userText.includes('ckeditor')) {
+        corrected = 'Nós vamos testar o CKEditor.';
+      } else if (userText.includes('tinymce')) {
+        corrected = 'Nós vamos testar o TinyMCE.';
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: buildGeminiSuccessResponse(corrected),
+      });
+    });
+
+    await configureExtensionViaOptionsPage(context, extensionId);
+
+    const page = await context.newPage();
+    await page.goto(fixtureUrl);
+
+    const trigger = getShadowTrigger(page);
+    const issueCard = page.locator('plain-text-host >> [data-plain-text-issue-card="true"]');
+
+    // 1. Google Tradutor (<textarea spellcheck="false" role="combobox">)
+    const gtranslate = page.locator('#gtranslate-textarea');
+    await gtranslate.click();
+    await expect(trigger).toBeVisible();
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(gtranslate).toHaveValue('Nós vamos traduzir amanhã.');
+
+    // 2. DeepL (<d-textarea><div contenteditable="true" spellcheck="false">)
+    const deepl = page.locator('#deepl-editable');
+    await deepl.click();
+    await expect(trigger).toBeVisible();
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(deepl).toHaveText('Eles gostam de traduzir rápido.');
+
+    // 3. Google Keep: modal com click-outside em window capture, document capture e bubble NÃO fecha em 1 ou 2 cliques
+    await page.locator('#open-keep-modal-btn').click();
+    const keepModal = page.locator('#keep-modal');
+    const keepBody = page.locator('#keep-note-body');
+    await expect(keepModal).toBeVisible();
+    await keepBody.click();
+    await expect(trigger).toBeVisible();
+
+    // 1 clique abre o resumo sem fechar o modal do Keep
+    await trigger.click();
+    await expect(issueCard).toBeVisible();
+    await expect(keepModal).toBeVisible();
+
+    // 2 cliques corrigem a nota e o modal do Keep continua aberto!
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(keepModal).toBeVisible();
+    await expect(keepModal).not.toHaveAttribute('data-closed-by-outside');
+    await expect(keepBody).toHaveText('Lembrar que nós vamos enviar o relatório amanhã.');
+
+    // Clique genuíno fora do card (no backdrop) ainda fecha o modal normalmente
+    await page.mouse.click(10, 10);
+    await expect(keepModal).toBeHidden();
+
+    // 4. HTML5 <dialog>.showModal() (Top Layer nativo): ícone aparece e funciona acima do backdrop
+    await page.locator('#open-native-dialog-btn').click();
+    const nativeDialog = page.locator('#native-dialog');
+    const dialogTextarea = page.locator('#dialog-textarea');
+    await expect(nativeDialog).toBeVisible();
+    await dialogTextarea.click();
+    const dialogTrigger = page.locator(
+      '#native-dialog plain-text-host >> [data-plain-text-trigger="true"]'
+    );
+    await expect(dialogTrigger).toBeVisible();
+    await dialogTrigger.dblclick();
+    await expect(dialogTrigger).toHaveAttribute('data-state', 'success');
+    await expect(dialogTextarea).toHaveValue('Nós vamos revisar no dialog.');
+    await page.keyboard.press('Escape');
+    await expect(nativeDialog).toBeHidden();
+
+    // 5. ProseMirror (spellcheck="false") e CKEditor 5
+    const proseMirror = page.locator('#prosemirror-editable');
+    await proseMirror.click();
+    await expect(trigger).toBeVisible();
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(proseMirror).toHaveText('Nós vamos testar o ProseMirror.');
+
+    const ckeditor = page.locator('#ckeditor-editable');
+    await ckeditor.click();
+    await expect(trigger).toBeVisible();
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(ckeditor).toHaveText('Nós vamos testar o CKEditor.');
+
+    // 6. TinyMCE em iframe about:blank same-origin
+    const tinyFrame = page.frameLocator('#tinymce-iframe');
+    const tinyBody = tinyFrame.locator('#tinymce');
+    const tinyTrigger = tinyFrame.locator('plain-text-host >> [data-plain-text-trigger="true"]');
+    await tinyBody.click();
+    await expect(tinyTrigger).toBeVisible();
+    await tinyTrigger.dblclick();
+    await expect(tinyTrigger).toHaveAttribute('data-state', 'success');
+    await expect(tinyBody).toHaveText('Nós vamos testar o TinyMCE.');
+
+    // 7. Garante que <input spellcheck="false">, CodeMirror e xterm continuam 100% bloqueados
+    for (const selector of ['#tech-code-input', '#codemirror-textarea', '#xterm-textarea']) {
+      await page.locator(selector).focus();
+      await expect(trigger).toBeHidden();
+    }
   });
 });

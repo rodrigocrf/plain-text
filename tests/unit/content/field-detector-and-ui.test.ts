@@ -1506,4 +1506,157 @@ describe('field-detector e UI em Shadow DOM', () => {
 
     cleanup();
   });
+
+  it('detecta Google Tradutor e DeepL mesmo com spellcheck="false" e continua bloqueando <input spellcheck="false">, CodeMirror e xterm', () => {
+    // Google Tradutor: <textarea class="er8xn" spellcheck="false" autocomplete="off" role="combobox">
+    const gtranslate = document.createElement('textarea');
+    gtranslate.className = 'er8xn';
+    gtranslate.setAttribute('aria-label', 'Texto de origem');
+    gtranslate.setAttribute('autocomplete', 'off');
+    gtranslate.setAttribute('spellcheck', 'false');
+    gtranslate.setAttribute('role', 'combobox');
+    mockVisibleRect(gtranslate);
+    document.body.appendChild(gtranslate);
+    expect(detectEligibleField(gtranslate)?.eligibility).toEqual({ allowed: true });
+
+    // DeepL: <d-textarea><div contenteditable="true" spellcheck="false" data-content="true" data-gramm="false">
+    const dTextarea = document.createElement('d-textarea');
+    dTextarea.setAttribute('data-testid', 'translator-source-input');
+    const deeplEditable = document.createElement('div');
+    deeplEditable.setAttribute('contenteditable', 'true');
+    deeplEditable.setAttribute('role', 'textbox');
+    deeplEditable.setAttribute('spellcheck', 'false');
+    deeplEditable.setAttribute('data-content', 'true');
+    deeplEditable.setAttribute('data-gramm', 'false');
+    mockVisibleRect(deeplEditable);
+    dTextarea.appendChild(deeplEditable);
+    document.body.appendChild(dTextarea);
+    expect(detectEligibleField(deeplEditable)?.eligibility).toEqual({ allowed: true });
+
+    // <input type="text" spellcheck="false"> continua bloqueado (identificadores/códigos técnicos)
+    const techInput = document.createElement('input');
+    techInput.type = 'text';
+    techInput.setAttribute('spellcheck', 'false');
+    mockVisibleRect(techInput);
+    document.body.appendChild(techInput);
+    expect(detectEligibleField(techInput)?.eligibility).toEqual({
+      allowed: false,
+      reason: 'SPELLCHECK_DISABLED',
+    });
+
+    // CodeMirror 5 e xterm.js continuam bloqueados como editores de código
+    const cm5 = document.createElement('div');
+    cm5.className = 'CodeMirror';
+    const cmTextarea = document.createElement('textarea');
+    cmTextarea.setAttribute('spellcheck', 'false');
+    mockVisibleRect(cmTextarea);
+    cm5.appendChild(cmTextarea);
+    document.body.appendChild(cm5);
+    expect(detectEligibleField(cmTextarea)?.eligibility).toEqual({
+      allowed: false,
+      reason: 'CODE_EDITOR',
+    });
+
+    const xterm = document.createElement('div');
+    xterm.className = 'xterm';
+    const xtermTa = document.createElement('textarea');
+    xtermTa.className = 'xterm-helper-textarea';
+    mockVisibleRect(xtermTa);
+    xterm.appendChild(xtermTa);
+    document.body.appendChild(xterm);
+    expect(detectEligibleField(xtermTa)?.eligibility).toEqual({
+      allowed: false,
+      reason: 'CODE_EDITOR',
+    });
+  });
+
+  it('impede que cliques e duplos cliques no ícone fechem modais click-outside (Google Keep) e monta host dentro de <dialog open>', async () => {
+    // 1. Simula modal estilo Google Keep com listeners click-outside em document (capture + bubble)
+    const keepModal = document.createElement('div');
+    keepModal.setAttribute('role', 'dialog');
+    keepModal.setAttribute('aria-modal', 'true');
+    const keepBody = document.createElement('div');
+    keepBody.setAttribute('contenteditable', 'true');
+    keepBody.setAttribute('role', 'textbox');
+    keepBody.setAttribute('aria-label', 'Nota');
+    keepBody.textContent = 'Nos vai amanha';
+    mockVisibleRect(keepBody);
+    keepModal.appendChild(keepBody);
+    document.body.appendChild(keepModal);
+
+    let modalClosedCount = 0;
+    const closeIfOutside = (event: Event): void => {
+      if (!(event.target instanceof Node) || !keepModal.contains(event.target)) {
+        modalClosedCount += 1;
+      }
+    };
+    for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click'] as const) {
+      document.addEventListener(type, closeIfOutside, true);
+      document.addEventListener(type, closeIfOutside, false);
+    }
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const onRevision = vi.fn(() =>
+      Promise.resolve({ ok: true as const, correctionCount: 3, canUndo: true })
+    );
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+      onRevisionRequested: onRevision,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      keepBody.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      expect(trigger.hidden).toBe(false);
+
+      // Dispara sequência real de ponteiro/mouse (composed: true) no botão -> shield bloqueia antes de document!
+      trigger.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, cancelable: true, composed: true })
+      );
+      const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true });
+      trigger.dispatchEvent(md);
+      expect(md.defaultPrevented).toBe(true);
+      trigger.dispatchEvent(
+        new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true })
+      );
+      trigger.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, detail: 1 })
+      );
+      trigger.dispatchEvent(
+        new MouseEvent('dblclick', { bubbles: true, cancelable: true, composed: true, detail: 2 })
+      );
+
+      await vi.waitFor(() => {
+        expect(onRevision).toHaveBeenCalledTimes(1);
+      });
+      expect(modalClosedCount).toBe(0);
+
+      // 2. <dialog open> nativo (HTML5 Top Layer): host monta dentro do <dialog> e retorna a <html> ao desfocar
+      const nativeDialog = document.createElement('dialog');
+      nativeDialog.setAttribute('open', '');
+      const dialogTextarea = document.createElement('textarea');
+      dialogTextarea.value = 'Nos vai testar';
+      mockVisibleRect(dialogTextarea);
+      nativeDialog.appendChild(dialogTextarea);
+      document.body.appendChild(nativeDialog);
+
+      dialogTextarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      const host = document.querySelector(SHADOW_HOST_TAG);
+      expect(host?.parentElement).toBe(nativeDialog);
+
+      dialogTextarea.dispatchEvent(
+        new FocusEvent('focusout', { bubbles: true, relatedTarget: null })
+      );
+      expect(host?.parentElement).toBe(document.documentElement);
+    } finally {
+      for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click'] as const) {
+        document.removeEventListener(type, closeIfOutside, true);
+        document.removeEventListener(type, closeIfOutside, false);
+      }
+      cleanup();
+    }
+  });
 });

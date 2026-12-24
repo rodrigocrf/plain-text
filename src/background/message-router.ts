@@ -26,6 +26,7 @@ export type RouterResponse =
 export interface MessageSenderInfo {
   readonly id?: string | undefined;
   readonly url?: string | undefined;
+  readonly origin?: string | undefined;
   readonly tab?: { readonly id?: number | undefined } | undefined;
 }
 
@@ -49,6 +50,19 @@ function parseSenderUrl(rawUrl: string | undefined): URL | null {
   }
 }
 
+function resolveTrustedSenderUrl(sender: MessageSenderInfo): URL | null {
+  const parsedUrl = parseSenderUrl(sender.url);
+  if (!parsedUrl) {
+    return null;
+  }
+  // Subframes same-origin de editores em iframe (ex.: TinyMCE/CKEditor 4 com about:blank/about:srcdoc)
+  // herdam a origem confiável preenchida pelo navegador em sender.origin.
+  if (parsedUrl.protocol === 'about:' && sender.origin && sender.origin !== 'null') {
+    return parseSenderUrl(sender.origin);
+  }
+  return parsedUrl;
+}
+
 export function isTrustedContentSender(
   sender: MessageSenderInfo,
   runtimeId: string,
@@ -60,7 +74,7 @@ export function isTrustedContentSender(
   if (typeof sender.tab?.id !== 'number') {
     return false;
   }
-  const parsed = parseSenderUrl(sender.url);
+  const parsed = resolveTrustedSenderUrl(sender);
   if (!parsed) {
     return false;
   }
@@ -243,7 +257,7 @@ export async function routeRuntimeMessage(
     return null;
   }
 
-  const senderHostname = parseSenderUrl(sender.url)?.hostname ?? '';
+  const senderHostname = resolveTrustedSenderUrl(sender)?.hostname ?? '';
   try {
     return await handleContentMessage(rawMsg, senderHostname, sender.tab?.id, deps);
   } catch {

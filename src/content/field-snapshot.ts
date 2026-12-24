@@ -287,8 +287,34 @@ export function readContentEditableText(root: HTMLElement): string {
   return segments.map((seg) => (seg.kind === 'break' ? '\n' : seg.node.data)).join('');
 }
 
+function isSelectionObject(value: unknown): value is Selection {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  return (
+    typeof Reflect.get(value, 'rangeCount') === 'number' &&
+    typeof Reflect.get(value, 'getRangeAt') === 'function' &&
+    typeof Reflect.get(value, 'removeAllRanges') === 'function' &&
+    typeof Reflect.get(value, 'addRange') === 'function'
+  );
+}
+
+export function getSelectionForNode(root: HTMLElement): Selection | null {
+  const rootNode = root.getRootNode();
+  if (rootNode instanceof ShadowRoot) {
+    const shadowGetSelection: unknown = Reflect.get(rootNode, 'getSelection');
+    if (typeof shadowGetSelection === 'function') {
+      const shadowSel: unknown = Reflect.apply(shadowGetSelection, rootNode, []);
+      if (isSelectionObject(shadowSel)) {
+        return shadowSel;
+      }
+    }
+  }
+  return root.ownerDocument.defaultView?.getSelection() ?? null;
+}
+
 function extractSelectionInsideRoot(root: HTMLElement): Range | null {
-  const selection = root.ownerDocument.defaultView?.getSelection();
+  const selection = getSelectionForNode(root);
   if (!selection || selection.rangeCount === 0) {
     return null;
   }

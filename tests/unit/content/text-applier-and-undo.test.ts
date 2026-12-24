@@ -449,4 +449,116 @@ describe('text-applier, undo-manager e concorrência', () => {
 
     cleanup();
   });
+
+  it('reconhece os principais editores ricos gerenciados da web (DeepL, ProseMirror, Quill, Slate, Draft.js, Notion, CKEditor 5, Froala, Trix, Gutenberg)', () => {
+    const cases: Array<{ readonly label: string; readonly create: () => HTMLElement }> = [
+      {
+        label: 'DeepL <d-textarea>',
+        create: () => {
+          const wrapper = document.createElement('d-textarea');
+          const inner = document.createElement('div');
+          inner.setAttribute('contenteditable', 'true');
+          inner.setAttribute('spellcheck', 'false');
+          const p = document.createElement('p');
+          p.setAttribute('_d-id', '4');
+          p.textContent = 'Nos vai testar';
+          inner.appendChild(p);
+          wrapper.appendChild(inner);
+          document.body.appendChild(wrapper);
+          return inner;
+        },
+      },
+      {
+        label: 'ProseMirror / TipTap / ChatGPT / Claude / Jira',
+        create: () => {
+          const el = document.createElement('div');
+          el.className = 'ProseMirror';
+          el.setAttribute('contenteditable', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'Quill / Slack / Gemini',
+        create: () => {
+          const el = document.createElement('div');
+          el.className = 'ql-editor';
+          el.setAttribute('contenteditable', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'Slate / Discord',
+        create: () => {
+          const el = document.createElement('div');
+          el.setAttribute('contenteditable', 'true');
+          el.setAttribute('data-slate-editor', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'Draft.js / X',
+        create: () => {
+          const el = document.createElement('div');
+          el.className = 'public-DraftEditor-content';
+          el.setAttribute('contenteditable', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'Notion leaf root',
+        create: () => {
+          const el = document.createElement('div');
+          el.setAttribute('contenteditable', 'true');
+          el.setAttribute('data-content-editable-leaf', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'CKEditor 5',
+        create: () => {
+          const el = document.createElement('div');
+          el.className = 'ck ck-content ck-editor__editable';
+          el.setAttribute('contenteditable', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'Froala',
+        create: () => {
+          const el = document.createElement('div');
+          el.className = 'fr-element fr-view';
+          el.setAttribute('contenteditable', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'Trix',
+        create: () => {
+          const el = document.createElement('trix-editor');
+          el.setAttribute('contenteditable', 'true');
+          return el;
+        },
+      },
+      {
+        label: 'WordPress Gutenberg',
+        create: () => {
+          const el = document.createElement('p');
+          el.className = 'block-editor-rich-text__editable';
+          el.setAttribute('contenteditable', 'true');
+          return el;
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      expect(isManagedRichEditor(testCase.create()), testCase.label).toBe(true);
+    }
+
+    // ContentEditable comum (Gmail / Google Keep) continua não gerenciado para preservar formatação inline
+    const keepBody = document.createElement('div');
+    keepBody.setAttribute('contenteditable', 'true');
+    keepBody.setAttribute('role', 'textbox');
+    keepBody.setAttribute('aria-label', 'Nota');
+    expect(isManagedRichEditor(keepBody)).toBe(false);
+  });
 });
