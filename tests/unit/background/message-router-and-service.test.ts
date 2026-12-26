@@ -166,6 +166,8 @@ describe('messages, message-router e revision-service', () => {
         realtimeSpellcheckEnabled: true,
         realtimeAiPreviewEnabled: true,
         colorVisionProfile: 'default',
+        correctionShortcut: 'Tab',
+        customCorrectionShortcut: null,
       },
     });
   });

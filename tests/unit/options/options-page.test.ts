@@ -9,12 +9,17 @@ import {
   removeDisabledDomain,
   withActiveProvider,
   withColorVisionProfile,
+  withCorrectionShortcut,
   withGrantedConsent,
   withRealtimeAiPreview,
   withRealtimeSpellcheck,
   withRevokedConsent,
 } from '@/options/options-store';
-import { COLOR_VISION_THEMES, LGPD_CONSENT_VERSION } from '@/shared/constants';
+import {
+  COLOR_VISION_THEMES,
+  CORRECTION_SHORTCUT_SPECS,
+  LGPD_CONSENT_VERSION,
+} from '@/shared/constants';
 import { DEFAULT_EXTENSION_SETTINGS, hasActiveConsent } from '@/shared/storage-schema';
 
 function mountOptionsHtml(): void {
@@ -73,6 +78,9 @@ describe('options-store e página de opções', () => {
 
     const deuteranopia = withColorVisionProfile(aiPreviewOff, 'deuteranopia');
     expect(deuteranopia.colorVisionProfile).toBe('deuteranopia');
+
+    const altEnter = withCorrectionShortcut(deuteranopia, 'Alt+Enter');
+    expect(altEnter.correctionShortcut).toBe('Alt+Enter');
   });
 
   it('salva chave, exibe feedback visual inline de carregando/sucesso/erro no teste de conexão e remove chave', async () => {
@@ -212,5 +220,118 @@ describe('options-store e página de opções', () => {
       expect(select.disabled).toBe(true);
       expect(aiPreviewToggle.disabled).toBe(true);
     });
+  });
+
+  it('inicia o menu de tecla de atalho com Tab por padrão e persiste a escolha do usuário', async () => {
+    const store = createInMemoryOptionsStore(DEFAULT_EXTENSION_SETTINGS, false);
+    await initializeOptionsPage({ doc: document, store });
+
+    const shortcutSelect = getRequiredEl('correction-shortcut-select', HTMLSelectElement);
+    const shortcutDesc = getRequiredEl('correction-shortcut-description', HTMLElement);
+    const statusBanner = getRequiredEl('global-status', HTMLElement);
+
+    expect(shortcutSelect.value).toBe('Tab');
+    expect(shortcutDesc.textContent).toBe(CORRECTION_SHORTCUT_SPECS.Tab.description);
+
+    shortcutSelect.value = 'Alt+Enter';
+    shortcutSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.correctionShortcut).toBe('Alt+Enter');
+    });
+    expect(shortcutDesc.textContent).toBe(CORRECTION_SHORTCUT_SPECS['Alt+Enter'].description);
+    expect(statusBanner.textContent).toContain('Alt + Enter');
+
+    shortcutSelect.value = 'disabled';
+    shortcutSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.correctionShortcut).toBe('disabled');
+    });
+    expect(shortcutDesc.textContent).toBe(CORRECTION_SHORTCUT_SPECS.disabled.description);
+  });
+
+  it('grava atalho personalizado de teclado (Ctrl+K) e botão do mouse (Mouse 4), valida teclas reservadas e permite limpar', async () => {
+    const store = createInMemoryOptionsStore(DEFAULT_EXTENSION_SETTINGS, false);
+    await initializeOptionsPage({ doc: document, store });
+
+    const shortcutSelect = getRequiredEl('correction-shortcut-select', HTMLSelectElement);
+    const shortcutBox = getRequiredEl('custom-shortcut-box', HTMLElement);
+    const shortcutBadge = getRequiredEl('custom-shortcut-badge', HTMLElement);
+    const recordBtn = getRequiredEl('record-custom-shortcut-btn', HTMLButtonElement);
+    const cancelBtn = getRequiredEl('cancel-custom-shortcut-btn', HTMLButtonElement);
+    const clearBtn = getRequiredEl('clear-custom-shortcut-btn', HTMLButtonElement);
+    const feedback = getRequiredEl('custom-shortcut-feedback', HTMLElement);
+
+    expect(shortcutBadge.textContent.trim()).toBe('Nenhum definido');
+    expect(clearBtn.disabled).toBe(true);
+
+    // Inicia gravação, rejeita letra pura sem modificador e aceita Ctrl+K
+    recordBtn.click();
+    expect(shortcutBox.getAttribute('data-recording')).toBe('true');
+    expect(cancelBtn.hidden).toBe(false);
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', bubbles: true, cancelable: true })
+    );
+    expect(shortcutBox.getAttribute('data-recording')).toBe('true');
+    expect(feedback.getAttribute('data-variant')).toBe('error');
+
+    const ctrlK = new KeyboardEvent('keydown', {
+      key: 'k',
+      code: 'KeyK',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(ctrlK);
+    expect(ctrlK.defaultPrevented).toBe(true);
+
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.correctionShortcut).toBe('custom');
+      expect(state.settings.customCorrectionShortcut).toEqual({
+        kind: 'keyboard',
+        key: 'k',
+        code: 'KeyK',
+        ctrlKey: true,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      });
+    });
+    expect(shortcutSelect.value).toBe('custom');
+    expect(shortcutBadge.textContent).toBe('Ctrl+K');
+    expect(clearBtn.disabled).toBe(false);
+
+    // Grava botão lateral do mouse (Mouse 4 -> button: 3)
+    recordBtn.click();
+    const mouse4 = new MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true });
+    window.dispatchEvent(mouse4);
+    expect(mouse4.defaultPrevented).toBe(true);
+
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.customCorrectionShortcut).toEqual({
+        kind: 'mouse',
+        button: 3,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      });
+    });
+    expect(shortcutBadge.textContent).toBe('Mouse 4');
+
+    // Limpar personalizado volta ao padrão Tab
+    clearBtn.click();
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.correctionShortcut).toBe('Tab');
+      expect(state.settings.customCorrectionShortcut).toBeNull();
+    });
+    expect(shortcutSelect.value).toBe('Tab');
+    expect(shortcutBadge.textContent).toBe('Nenhum definido');
+    expect(clearBtn.disabled).toBe(true);
   });
 });

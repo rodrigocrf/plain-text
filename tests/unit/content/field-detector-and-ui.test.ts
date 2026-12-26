@@ -1865,4 +1865,297 @@ describe('field-detector e UI em Shadow DOM', () => {
       cleanupOffline();
     }
   });
+
+  it('aciona a correção com a tecla Tab por padrão sem perder foco, libera Tab em campo vazio ou já sem erros e respeita Shift+Tab/campos sensíveis', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = '';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const passwordInput = document.createElement('input');
+    passwordInput.type = 'password';
+    passwordInput.value = 'Nos vai senha';
+    mockVisibleRect(passwordInput);
+    document.body.appendChild(passwordInput);
+
+    const { storage, markSpy } = createMemoryOnboardingStorage(false);
+    const revisionSpy = vi.fn(() =>
+      Promise.resolve({
+        ok: true as const,
+        value: {
+          correctedText: 'Nós vamos amanhã.',
+          correctionCount: 3,
+          providerId: 'gemini' as const,
+        },
+      })
+    );
+
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+      revisionFetcher: revisionSpy,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      expect(trigger.getAttribute('aria-label')).toContain('Tab');
+
+      // 1. Campo vazio: Tab NÃO é interceptado para permitir navegação normal entre campos
+      const emptyTab = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(emptyTab);
+      expect(emptyTab.defaultPrevented).toBe(false);
+      expect(revisionSpy).not.toHaveBeenCalled();
+
+      // 2. Campo com texto + Shift+Tab: não dispara correção (mantém navegação reversa)
+      textarea.value = 'Nos vai amanha';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      const shiftTab = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(shiftTab);
+      expect(shiftTab.defaultPrevented).toBe(false);
+      expect(revisionSpy).not.toHaveBeenCalled();
+
+      // 3. Campo com texto + Tab puro: intercepta, corrige e marca onboarding como visto
+      const tabToFix = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(tabToFix);
+      expect(tabToFix.defaultPrevented).toBe(true);
+      await vi.waitFor(() => {
+        expect(trigger.getAttribute('data-state')).toBe('success');
+      });
+      expect(revisionSpy).toHaveBeenCalledTimes(1);
+      expect(markSpy).toHaveBeenCalledTimes(1);
+      expect(textarea.value).toBe('Nós vamos amanhã.');
+      expect(trigger.getAttribute('data-clean')).toBe('true');
+
+      // 4. Após texto validado sem erros (data-clean="true"), novo Tab passa livre para avançar no formulário
+      const tabAfterClean = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(tabAfterClean);
+      expect(tabAfterClean.defaultPrevented).toBe(false);
+      expect(revisionSpy).toHaveBeenCalledTimes(1);
+
+      // 5. Campo sensível (password) nunca aciona correção com Tab
+      passwordInput.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      const pwdTab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      passwordInput.dispatchEvent(pwdTab);
+      expect(pwdTab.defaultPrevented).toBe(false);
+      expect(revisionSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('respeita tecla de atalho personalizada (Alt+Enter / F2) e opção desativada no content script', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai testar atalho';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const onRevision = vi.fn(() =>
+      Promise.resolve({
+        ok: true as const,
+        correctionCount: 2,
+        canUndo: true,
+        appliedFullText: 'Nós vamos testar o atalho.',
+      })
+    );
+
+    const cleanupCustom = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+      initialCorrectionShortcut: 'Alt+Enter',
+      onRevisionRequested: onRevision,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      expect(trigger.getAttribute('aria-label')).toContain('Alt+Enter');
+
+      // Tab não dispara quando o usuário escolheu Alt+Enter
+      const tabEvent = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(tabEvent);
+      expect(tabEvent.defaultPrevented).toBe(false);
+      expect(onRevision).not.toHaveBeenCalled();
+
+      // Alt+Enter dispara a correção imediatamente
+      const altEnter = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(altEnter);
+      expect(altEnter.defaultPrevented).toBe(true);
+      await vi.waitFor(() => {
+        expect(onRevision).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      cleanupCustom();
+    }
+
+    // Modo desativado: nenhum atalho dispara, somente 2 cliques no ícone
+    onRevision.mockClear();
+    const cleanupDisabled = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+      initialCorrectionShortcut: 'disabled',
+      onRevisionRequested: onRevision,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      expect(trigger.getAttribute('aria-label')).not.toContain('Tab');
+
+      const tabEvent = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(tabEvent);
+      expect(tabEvent.defaultPrevented).toBe(false);
+      expect(onRevision).not.toHaveBeenCalled();
+
+      trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      await vi.waitFor(() => {
+        expect(onRevision).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      cleanupDisabled();
+    }
+  });
+
+  it('aciona correção por atalho personalizado de mouse (Mouse 4) suprimindo mouseup/auxclick e exibe balão flutuante discreto com curta duração', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Nos vai testar mouse';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const onRevision = vi.fn(() =>
+      Promise.resolve({
+        ok: true as const,
+        correctionCount: 2,
+        canUndo: true,
+        appliedFullText: 'Nós vamos testar o mouse.',
+      })
+    );
+
+    // 1. Balão flutuante discreto aparece por curta duração acima do ícone e não repete no mesmo campo
+    const cleanupHint = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+      initialCorrectionShortcut: 'Tab',
+      shortcutHintDurationMs: 260,
+      onRevisionRequested: onRevision,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      const hintBubble = requireHtmlElement(shadow, '[data-plain-text-shortcut-hint="true"]');
+
+      // Aguarda onboardingStorage resolver antes de focar
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      expect(hintBubble.hidden).toBe(false);
+      expect(hintBubble.textContent).toBe('Ou aperte Tab para corrigir');
+      expect(hintBubble.getAttribute('aria-hidden')).toBe('true');
+
+      // Desaparece automaticamente após a curta duração configurada
+      await vi.waitFor(
+        () => {
+          expect(hintBubble.hidden).toBe(true);
+        },
+        { timeout: 1_000 }
+      );
+
+      // Refocar o mesmo campo não incomoda exibindo o balão novamente
+      textarea.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      expect(hintBubble.hidden).toBe(true);
+    } finally {
+      cleanupHint();
+    }
+
+    // 2. Atalho personalizado de mouse (Mouse 4 -> button: 3) mostra "Ou use Mouse 4 para corrigir" e corrige sem navegar
+    const cleanupMouse = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+      initialCorrectionShortcut: 'custom',
+      initialCustomCorrectionShortcut: {
+        kind: 'mouse',
+        button: 3,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      },
+      shortcutHintDurationMs: 2_000,
+      onRevisionRequested: onRevision,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      const hintBubble = requireHtmlElement(shadow, '[data-plain-text-shortcut-hint="true"]');
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      expect(trigger.getAttribute('aria-label')).toContain('Mouse 4');
+      expect(hintBubble.hidden).toBe(false);
+      expect(hintBubble.textContent).toBe('Ou use Mouse 4 para corrigir');
+
+      const md = new MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true });
+      textarea.dispatchEvent(md);
+      expect(md.defaultPrevented).toBe(true);
+      expect(hintBubble.hidden).toBe(true);
+
+      const mu = new MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true });
+      textarea.dispatchEvent(mu);
+      expect(mu.defaultPrevented).toBe(true);
+
+      const aux = new MouseEvent('auxclick', { button: 3, bubbles: true, cancelable: true });
+      textarea.dispatchEvent(aux);
+      expect(aux.defaultPrevented).toBe(true);
+
+      await vi.waitFor(() => {
+        expect(onRevision).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      cleanupMouse();
+    }
+  });
 });

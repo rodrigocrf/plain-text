@@ -141,6 +141,8 @@ async function handleGetPublicConfig(
       realtimeSpellcheckEnabled: settings.realtimeSpellcheckEnabled,
       realtimeAiPreviewEnabled: settings.realtimeAiPreviewEnabled,
       colorVisionProfile: settings.colorVisionProfile,
+      correctionShortcut: settings.correctionShortcut,
+      customCorrectionShortcut: settings.customCorrectionShortcut,
     },
   };
 }

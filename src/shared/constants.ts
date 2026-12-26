@@ -33,11 +33,134 @@ export const WARMUP_THROTTLE_MS = 20_000;
 export const SUMMARY_CARD_KEEPALIVE_INTERVAL_MS = 20_000;
 export const CORRECTION_HIGHLIGHT_DURATION_MS = 4_500;
 export const UNDO_TOAST_DURATION_MS = 8_000;
+export const SHORTCUT_HINT_DURATION_MS = 2_800;
+export const SHORTCUT_HINT_FADE_MS = 220;
+export const MOUSE_SUPPRESSION_WINDOW_MS = 400;
 
 export const LGPD_CONSENT_VERSION = '2026-12-14-v2';
 
 export type ProviderId = 'gemini' | 'chrome-builtin';
 export type SupportedLanguage = typeof SUPPORTED_LANGUAGE;
+
+export type CorrectionShortcutId =
+  | 'Tab'
+  | 'F2'
+  | 'F8'
+  | 'Alt+Enter'
+  | 'Ctrl+Shift+Space'
+  | 'Ctrl+Shift+Enter'
+  | 'Alt+Shift+R'
+  | 'custom'
+  | 'disabled';
+
+export interface CustomKeyboardShortcut {
+  readonly kind: 'keyboard';
+  readonly key: string;
+  readonly code: string;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly shiftKey: boolean;
+  readonly metaKey: boolean;
+}
+
+export interface CustomMouseShortcut {
+  readonly kind: 'mouse';
+  readonly button: number;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly shiftKey: boolean;
+  readonly metaKey: boolean;
+}
+
+export type CustomShortcutBinding = CustomKeyboardShortcut | CustomMouseShortcut;
+
+export const DEFAULT_CORRECTION_SHORTCUT: CorrectionShortcutId = 'Tab';
+
+export const CORRECTION_SHORTCUT_IDS: readonly CorrectionShortcutId[] = [
+  'Tab',
+  'F2',
+  'F8',
+  'Alt+Enter',
+  'Ctrl+Shift+Space',
+  'Ctrl+Shift+Enter',
+  'Alt+Shift+R',
+  'custom',
+  'disabled',
+];
+
+export interface CorrectionShortcutSpec {
+  readonly id: CorrectionShortcutId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly description: string;
+}
+
+export const CORRECTION_SHORTCUT_SPECS: Readonly<
+  Record<CorrectionShortcutId, CorrectionShortcutSpec>
+> = {
+  Tab: {
+    id: 'Tab',
+    label: 'Tab (padrão)',
+    shortLabel: 'Tab',
+    description:
+      'Pressione Tab no campo com texto para corrigir. Em campos vazios ou já sem erros, o Tab continua avançando para o próximo campo (Shift+Tab permanece inalterado).',
+  },
+  F2: {
+    id: 'F2',
+    label: 'F2',
+    shortLabel: 'F2',
+    description:
+      'Tecla única dedicada para acionar a correção sem interferir na navegação por Tab em formulários.',
+  },
+  F8: {
+    id: 'F8',
+    label: 'F8',
+    shortLabel: 'F8',
+    description:
+      'Tecla de função dedicada para revisão rápida, sem conflito com F7 (navegação por cursor).',
+  },
+  'Alt+Enter': {
+    id: 'Alt+Enter',
+    label: 'Alt + Enter',
+    shortLabel: 'Alt+Enter',
+    description:
+      'Atalho confortável mantendo as mãos na posição de digitação, sem enviar formulários nem mensagens.',
+  },
+  'Ctrl+Shift+Space': {
+    id: 'Ctrl+Shift+Space',
+    label: 'Ctrl + Shift + Espaço',
+    shortLabel: 'Ctrl+Shift+Espaço',
+    description:
+      'Combinação segura que evita conflitos com teclas de edição e atalhos do navegador.',
+  },
+  'Ctrl+Shift+Enter': {
+    id: 'Ctrl+Shift+Enter',
+    label: 'Ctrl + Shift + Enter',
+    shortLabel: 'Ctrl+Shift+Enter',
+    description: 'Combinação para revisar mantendo o comportamento padrão de Enter e Shift+Enter.',
+  },
+  'Alt+Shift+R': {
+    id: 'Alt+Shift+R',
+    label: 'Alt + Shift + R',
+    shortLabel: 'Alt+Shift+R',
+    description:
+      'Atalho mnemônico (Revisar), compatível com teclados ABNT2 (sem conflito com AltGr).',
+  },
+  custom: {
+    id: 'custom',
+    label: 'Personalizado (qualquer tecla ou botão do mouse)',
+    shortLabel: '',
+    description:
+      'Use o gravador abaixo para definir qualquer tecla, combinação do teclado ou botão do mouse reconhecido pelo sistema operacional.',
+  },
+  disabled: {
+    id: 'disabled',
+    label: 'Desativado (somente 2 cliques no ícone)',
+    shortLabel: '',
+    description:
+      'Desativa o atalho de teclado e mantém a correção exclusivamente pelos 2 cliques no ícone flutuante.',
+  },
+};
 
 export type ColorVisionProfile =
   'default' | 'protanopia' | 'deuteranopia' | 'tritanopia' | 'achromatopsia';

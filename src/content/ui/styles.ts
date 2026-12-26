@@ -287,7 +287,8 @@ export const SHADOW_STYLES = `
 @media (prefers-reduced-motion: reduce) {
   .pt-trigger[data-state='idle'][data-analyzing='true'],
   .pt-trigger-badge[data-badge-mode='analyzing'],
-  .pt-checking-core {
+  .pt-checking-core,
+  .pt-shortcut-hint {
     animation: none;
   }
 
@@ -312,6 +313,65 @@ export const SHADOW_STYLES = `
 
 .pt-tooltip[hidden] {
   display: none;
+}
+
+.pt-shortcut-hint {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.84);
+  color: #f1f5f9;
+  font-size: 10.5px;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 200ms ease,
+    transform 200ms ease;
+  animation: pt-hint-enter 160ms ease-out;
+}
+
+.pt-shortcut-hint[data-fading='true'] {
+  opacity: 0;
+  transform: translateY(-2px);
+}
+
+.pt-shortcut-hint[hidden] {
+  display: none;
+}
+
+.pt-shortcut-kbd {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(226, 232, 240, 0.32);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+@keyframes pt-hint-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .pt-popover {

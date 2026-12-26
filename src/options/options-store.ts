@@ -1,7 +1,10 @@
 import {
+  DEFAULT_CORRECTION_SHORTCUT,
   LGPD_CONSENT_VERSION,
   PROTOCOL_VERSION,
   type ColorVisionProfile,
+  type CorrectionShortcutId,
+  type CustomShortcutBinding,
   type ProviderId,
 } from '@/shared/constants';
 import type { TestProviderConnectionRequest } from '@/shared/messages';
@@ -64,6 +67,35 @@ export function withColorVisionProfile(
   profile: ColorVisionProfile
 ): ExtensionSettings {
   return { ...settings, colorVisionProfile: profile };
+}
+
+export function withCorrectionShortcut(
+  settings: ExtensionSettings,
+  shortcut: CorrectionShortcutId
+): ExtensionSettings {
+  return { ...settings, correctionShortcut: shortcut };
+}
+
+export function withCustomCorrectionShortcut(
+  settings: ExtensionSettings,
+  binding: CustomShortcutBinding | null
+): ExtensionSettings {
+  if (binding) {
+    return {
+      ...settings,
+      correctionShortcut: 'custom',
+      customCorrectionShortcut: binding,
+    };
+  }
+  const fallbackShortcut =
+    settings.correctionShortcut === 'custom'
+      ? DEFAULT_CORRECTION_SHORTCUT
+      : settings.correctionShortcut;
+  return {
+    ...settings,
+    correctionShortcut: fallbackShortcut,
+    customCorrectionShortcut: null,
+  };
 }
 
 export function withGrantedConsent(

@@ -1,9 +1,18 @@
-import { COLOR_VISION_THEMES, type ColorVisionProfile, type ProviderId } from '@/shared/constants';
+import {
+  COLOR_VISION_THEMES,
+  CORRECTION_SHORTCUT_SPECS,
+  type ColorVisionProfile,
+  type CorrectionShortcutId,
+  type CustomShortcutBinding,
+  type ProviderId,
+} from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
+import { formatCustomShortcutLabel } from '@/shared/shortcut';
 import {
   DEFAULT_EXTENSION_SETTINGS,
   hasActiveConsent,
   isColorVisionProfile,
+  isCorrectionShortcutId,
   type ExtensionSettings,
 } from '@/shared/storage-schema';
 import {
@@ -12,12 +21,15 @@ import {
   removeDisabledDomain,
   withActiveProvider,
   withColorVisionProfile,
+  withCorrectionShortcut,
+  withCustomCorrectionShortcut,
   withGrantedConsent,
   withRealtimeAiPreview,
   withRealtimeSpellcheck,
   withRevokedConsent,
   type OptionsStore,
 } from '@/options/options-store';
+import { CustomShortcutRecorder } from '@/options/shortcut-recorder';
 
 export interface OptionsPageInitOptions {
   readonly doc?: Document;
@@ -60,6 +72,14 @@ interface OptionsElements {
   readonly previewWord2: HTMLElement;
   readonly previewHighlight1: HTMLElement;
   readonly previewHighlight2: HTMLElement;
+  readonly correctionShortcutSelect: HTMLSelectElement;
+  readonly correctionShortcutDescription: HTMLElement;
+  readonly customShortcutBox: HTMLElement;
+  readonly customShortcutBadge: HTMLElement;
+  readonly recordCustomShortcutBtn: HTMLButtonElement;
+  readonly cancelCustomShortcutBtn: HTMLButtonElement;
+  readonly clearCustomShortcutBtn: HTMLButtonElement;
+  readonly customShortcutFeedback: HTMLElement;
   readonly domainForm: HTMLFormElement;
   readonly domainInput: HTMLInputElement;
   readonly domainList: HTMLUListElement;
@@ -95,6 +115,14 @@ function queryOptionsElements(doc: Document): OptionsElements {
     previewWord2: getEl(doc, 'underline-preview-word-2', HTMLElement),
     previewHighlight1: getEl(doc, 'highlight-preview-word-1', HTMLElement),
     previewHighlight2: getEl(doc, 'highlight-preview-word-2', HTMLElement),
+    correctionShortcutSelect: getEl(doc, 'correction-shortcut-select', HTMLSelectElement),
+    correctionShortcutDescription: getEl(doc, 'correction-shortcut-description', HTMLElement),
+    customShortcutBox: getEl(doc, 'custom-shortcut-box', HTMLElement),
+    customShortcutBadge: getEl(doc, 'custom-shortcut-badge', HTMLElement),
+    recordCustomShortcutBtn: getEl(doc, 'record-custom-shortcut-btn', HTMLButtonElement),
+    cancelCustomShortcutBtn: getEl(doc, 'cancel-custom-shortcut-btn', HTMLButtonElement),
+    clearCustomShortcutBtn: getEl(doc, 'clear-custom-shortcut-btn', HTMLButtonElement),
+    customShortcutFeedback: getEl(doc, 'custom-shortcut-feedback', HTMLElement),
     domainForm: getEl(doc, 'disabled-domain-form', HTMLFormElement),
     domainInput: getEl(doc, 'disabled-domain-input', HTMLInputElement),
     domainList: getEl(doc, 'disabled-domains-list', HTMLUListElement),
@@ -121,6 +149,7 @@ class OptionsController {
   private readonly doc: Document;
   private readonly store: OptionsStore;
   private readonly els: OptionsElements;
+  private readonly shortcutRecorder: CustomShortcutRecorder;
   private settings: ExtensionSettings = DEFAULT_EXTENSION_SETTINGS;
   private hasGeminiKey = false;
   private resolvedGeminiModel: string | null = null;
@@ -129,6 +158,25 @@ class OptionsController {
     this.doc = doc;
     this.store = store;
     this.els = queryOptionsElements(doc);
+    this.shortcutRecorder = new CustomShortcutRecorder(
+      doc.defaultView ?? window,
+      {
+        captureBox: this.els.customShortcutBox,
+        recordButton: this.els.recordCustomShortcutBtn,
+        cancelButton: this.els.cancelCustomShortcutBtn,
+      },
+      {
+        onCaptured: (binding) => {
+          void this.handleCustomShortcutCaptured(binding);
+        },
+        onFeedback: (message, variant) => {
+          this.showCustomShortcutFeedback(message, variant);
+        },
+        onRecordingChange: (recording) => {
+          this.syncRecorderUi(recording);
+        },
+      }
+    );
   }
 
   public async init(): Promise<void> {
@@ -177,9 +225,33 @@ class OptionsController {
         void this.handleColorVisionChange(value);
       }
     });
+    this.els.correctionShortcutSelect.addEventListener('change', () => {
+      const value = this.els.correctionShortcutSelect.value;
+      if (isCorrectionShortcutId(value)) {
+        void this.handleCorrectionShortcutChange(value);
+      }
+    });
+    this.bindCustomShortcutButtons();
     this.els.domainForm.addEventListener('submit', (event) => {
       event.preventDefault();
       void this.handleAddDomain();
+    });
+  }
+
+  private bindCustomShortcutButtons(): void {
+    this.els.recordCustomShortcutBtn.addEventListener('click', () => {
+      if (this.shortcutRecorder.isRecording()) {
+        this.shortcutRecorder.stop('Gravação cancelada.');
+        return;
+      }
+      this.shortcutRecorder.start();
+    });
+    this.els.cancelCustomShortcutBtn.addEventListener('click', () => {
+      this.shortcutRecorder.stop('Gravação cancelada.');
+    });
+    this.els.clearCustomShortcutBtn.addEventListener('click', () => {
+      this.shortcutRecorder.stop();
+      void this.handleClearCustomShortcut();
     });
   }
 
@@ -204,7 +276,37 @@ class OptionsController {
       'gemini'
     );
     this.renderAccessibilityControls();
+    this.renderShortcutControls();
     this.renderDisabledDomains();
+  }
+
+  private renderShortcutControls(): void {
+    this.els.correctionShortcutSelect.value = this.settings.correctionShortcut;
+    const custom = this.settings.customCorrectionShortcut;
+    const customLabel = custom ? formatCustomShortcutLabel(custom) : null;
+    if (this.settings.correctionShortcut === 'custom' && customLabel) {
+      this.els.correctionShortcutDescription.textContent = `Atalho personalizado ativo: ${customLabel}. Pressione no campo de texto para corrigir.`;
+    } else {
+      const spec = CORRECTION_SHORTCUT_SPECS[this.settings.correctionShortcut];
+      this.els.correctionShortcutDescription.textContent = spec.description;
+    }
+    this.els.customShortcutBadge.textContent = customLabel ?? 'Nenhum definido';
+    this.els.customShortcutBadge.setAttribute('data-empty', customLabel ? 'false' : 'true');
+    this.els.clearCustomShortcutBtn.disabled = custom === null;
+  }
+
+  private syncRecorderUi(recording: boolean): void {
+    this.els.customShortcutBox.setAttribute('data-recording', recording ? 'true' : 'false');
+    this.els.recordCustomShortcutBtn.textContent = recording
+      ? 'Aguardando tecla ou botão do mouse...'
+      : 'Gravar tecla ou botão do mouse';
+    this.els.cancelCustomShortcutBtn.hidden = !recording;
+  }
+
+  private showCustomShortcutFeedback(message: string, variant: 'info' | 'error'): void {
+    this.els.customShortcutFeedback.hidden = false;
+    this.els.customShortcutFeedback.setAttribute('data-variant', variant);
+    this.els.customShortcutFeedback.textContent = message;
   }
 
   private renderAccessibilityControls(): void {
@@ -379,6 +481,38 @@ class OptionsController {
     const next = withColorVisionProfile(this.settings, profile);
     const theme = COLOR_VISION_THEMES[profile];
     await this.persistSettings(next, `Modo de cor atualizado: ${theme.label}.`);
+  }
+
+  private async handleCorrectionShortcutChange(shortcut: CorrectionShortcutId): Promise<void> {
+    if (shortcut === 'custom' && this.settings.customCorrectionShortcut === null) {
+      const next = withCorrectionShortcut(this.settings, 'custom');
+      await this.persistSettings(
+        next,
+        'Modo personalizado selecionado. Grave abaixo a tecla ou botão do mouse desejado.'
+      );
+      this.shortcutRecorder.start();
+      return;
+    }
+    this.shortcutRecorder.stop();
+    const next = withCorrectionShortcut(this.settings, shortcut);
+    const label =
+      shortcut === 'custom' && next.customCorrectionShortcut
+        ? `Personalizado (${formatCustomShortcutLabel(next.customCorrectionShortcut)})`
+        : CORRECTION_SHORTCUT_SPECS[shortcut].label;
+    await this.persistSettings(next, `Atalho de correção atualizado: ${label}.`);
+  }
+
+  private async handleCustomShortcutCaptured(binding: CustomShortcutBinding): Promise<void> {
+    const next = withCustomCorrectionShortcut(this.settings, binding);
+    const label = formatCustomShortcutLabel(binding);
+    await this.persistSettings(next, `Atalho personalizado definido: ${label}.`);
+    this.showCustomShortcutFeedback(`Atalho gravado e ativado: ${label}.`, 'info');
+  }
+
+  private async handleClearCustomShortcut(): Promise<void> {
+    const next = withCustomCorrectionShortcut(this.settings, null);
+    await this.persistSettings(next, 'Atalho personalizado removido.');
+    this.showCustomShortcutFeedback('Atalho personalizado removido.', 'info');
   }
 
   private async handleAddDomain(): Promise<void> {

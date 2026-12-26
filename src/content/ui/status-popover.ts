@@ -115,6 +115,10 @@ export class StatusPopover {
     this.element.hidden = true;
   }
 
+  public isVisible(): boolean {
+    return !this.element.hidden;
+  }
+
   private setContent(
     variant: 'loading' | 'success' | 'error',
     text: string,

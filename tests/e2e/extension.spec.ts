@@ -1061,4 +1061,151 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
       await expect(trigger).toBeHidden();
     }
   });
+
+  test('corrige texto com a tecla Tab por padrão, libera Tab quando limpo e permite alterar o atalho no menu de configurações', async ({
+    context,
+    extensionId,
+    fixtureUrl,
+  }) => {
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      const url = route.request().url();
+      if (url.endsWith('/v1beta/models')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      const userText = extractGeminiUserText(route.request().postData() ?? '');
+      const corrected = userText.includes('atalho personalizado')
+        ? 'Nós vamos testar o atalho personalizado.'
+        : 'Nós vamos amanhã cedo.';
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: buildGeminiSuccessResponse(corrected),
+      });
+    });
+
+    await configureExtensionViaOptionsPage(context, extensionId);
+
+    const page = await context.newPage();
+    await page.goto(fixtureUrl);
+
+    const trigger = getShadowTrigger(page);
+    const shortcutHint = page.locator('plain-text-host >> [data-plain-text-shortcut-hint="true"]');
+    const input = page.locator('#plain-input');
+    const textarea = page.locator('#plain-textarea');
+
+    // 1. Atalho padrão (Tab) corrige o campo sem mover o foco para fora
+    await input.click();
+    await expect(trigger).toBeVisible();
+    await expect(trigger).toHaveAttribute('aria-label', /Tab/);
+
+    await page.keyboard.press('Tab');
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(trigger).toHaveAttribute('data-clean', 'true');
+    await expect(input).toHaveValue('Nós vamos amanhã cedo.');
+    await expect(input).toBeFocused();
+
+    // 2. Com o campo já sem erros (data-clean="true"), pressionar Tab novamente avança o foco normalmente
+    await page.keyboard.press('Tab');
+    await expect(input).not.toBeFocused();
+
+    // 3. Altera a tecla de atalho no menu das Configurações para Alt+Enter
+    const optionsPage = await context.newPage();
+    await optionsPage.goto(`chrome-extension://${extensionId}/options.html`);
+    const shortcutSelect = optionsPage.locator('#correction-shortcut-select');
+    await expect(shortcutSelect).toHaveValue('Tab');
+    await shortcutSelect.selectOption('Alt+Enter');
+    await expect(optionsPage.locator('#global-status')).toContainText('Alt + Enter');
+
+    // 4. Na aba aberta, o balão discreto aparece acima do ícone com o novo atalho, some rapidamente, Tab apenas navega e Alt+Enter corrige
+    await page.bringToFront();
+    await textarea.click();
+    await expect(trigger).toHaveAttribute('aria-label', /Alt\+Enter/);
+    await expect(shortcutHint).toBeVisible();
+    await expect(shortcutHint).toContainText('Ou aperte Alt+Enter para corrigir');
+    const triggerBox = await trigger.boundingBox();
+    const hintBox = await shortcutHint.boundingBox();
+    expect(triggerBox).not.toBeNull();
+    expect(hintBox).not.toBeNull();
+    if (triggerBox && hintBox) {
+      expect(hintBox.y + hintBox.height).toBeLessThanOrEqual(triggerBox.y);
+    }
+    await expect(shortcutHint).toBeHidden({ timeout: 5_000 });
+
+    await textarea.fill('Nos vai testar atalho personalizado');
+    await page.keyboard.press('Tab');
+    await expect(textarea).not.toBeFocused();
+    await expect(textarea).toHaveValue('Nos vai testar atalho personalizado');
+
+    await textarea.click();
+    await page.keyboard.press('Alt+Enter');
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(textarea).toHaveValue('Nós vamos testar o atalho personalizado.');
+
+    // 5. Grava atalho personalizado de teclado (F4) e depois de mouse (Mouse 4) nas Configurações
+    await optionsPage.bringToFront();
+    const recordBtn = optionsPage.locator('#record-custom-shortcut-btn');
+    const customBadge = optionsPage.locator('#custom-shortcut-badge');
+
+    await recordBtn.click();
+    await optionsPage.keyboard.press('F4');
+    await expect(shortcutSelect).toHaveValue('custom');
+    await expect(customBadge).toHaveText('F4');
+
+    await page.bringToFront();
+    await textarea.click();
+    await textarea.fill('Nos vai testar atalho personalizado');
+    await expect(trigger).toHaveAttribute('aria-label', /F4/);
+    await page.keyboard.press('F4');
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(textarea).toHaveValue('Nós vamos testar o atalho personalizado.');
+
+    // Grava botão lateral do mouse (Mouse 4 -> button: 3)
+    await optionsPage.bringToFront();
+    await recordBtn.click();
+    await optionsPage.evaluate(() => {
+      window.dispatchEvent(
+        new MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true })
+      );
+    });
+    await expect(shortcutSelect).toHaveValue('custom');
+    await expect(customBadge).toHaveText('Mouse 4');
+
+    await page.bringToFront();
+    await textarea.click();
+    await textarea.fill('Nos vai testar atalho personalizado');
+    await expect(trigger).toHaveAttribute('aria-label', /Mouse 4/);
+    await expect(shortcutHint).toBeVisible();
+    await expect(shortcutHint).toContainText('Ou use Mouse 4 para corrigir');
+    await textarea.evaluate((el) => {
+      el.dispatchEvent(new MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true }));
+    });
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(shortcutHint).toBeHidden();
+    await expect(textarea).toHaveValue('Nós vamos testar o atalho personalizado.');
+
+    // 6. Desativar atalho nas Configurações bloqueia atalhos, oculta balão e mantém apenas duplo clique
+    await optionsPage.bringToFront();
+    await shortcutSelect.selectOption('disabled');
+    await page.bringToFront();
+
+    await textarea.click();
+    await textarea.fill('Nos vai testar atalho personalizado');
+    await expect(trigger).not.toHaveAttribute('aria-label', /Mouse 4/);
+    await expect(shortcutHint).toBeHidden();
+    await textarea.evaluate((el) => {
+      el.dispatchEvent(new MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true }));
+    });
+    await expect(textarea).toHaveValue('Nos vai testar atalho personalizado');
+
+    await trigger.dblclick();
+    await expect(trigger).toHaveAttribute('data-state', 'success');
+    await expect(textarea).toHaveValue('Nós vamos testar o atalho personalizado.');
+  });
 });

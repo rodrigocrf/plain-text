@@ -1,9 +1,13 @@
 import {
   COLOR_VISION_THEMES,
+  DEFAULT_CORRECTION_SHORTCUT,
   DOUBLE_CLICK_DEBOUNCE_MS,
   SINGLE_CLICK_PREVIEW_DELAY_MS,
+  type CorrectionShortcutId,
+  type CustomShortcutBinding,
   type UnderlineTheme,
 } from '@/shared/constants';
+import { formatShortcutHint } from '@/shared/shortcut';
 import {
   createCheckingIcon,
   createCleanBadgeIcon,
@@ -96,6 +100,8 @@ export class TriggerButton {
   private aiDegraded = false;
   private verifiedClean = false;
   private analyzing = false;
+  private correctionShortcut: CorrectionShortcutId = DEFAULT_CORRECTION_SHORTCUT;
+  private customCorrectionShortcut: CustomShortcutBinding | null = null;
   private theme: UnderlineTheme = COLOR_VISION_THEMES.default;
   private lastTriggeredAtMs = 0;
   private singleClickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -323,6 +329,15 @@ export class TriggerButton {
     this.syncAriaLabel();
   }
 
+  public setCorrectionShortcut(
+    shortcut: CorrectionShortcutId,
+    customBinding: CustomShortcutBinding | null = null
+  ): void {
+    this.correctionShortcut = shortcut;
+    this.customCorrectionShortcut = customBinding;
+    this.syncAriaLabel();
+  }
+
   public isVerifiedClean(): boolean {
     return this.verifiedClean;
   }
@@ -382,18 +397,30 @@ export class TriggerButton {
     this.syncBadgeContentAndVisibility();
   }
 
+  private formatActionHint(verb: 'corrigir' | 'revisar'): string {
+    const shortcutLabel = formatShortcutHint(
+      this.correctionShortcut,
+      this.customCorrectionShortcut
+    );
+    if (!shortcutLabel) {
+      return `2 cliques para ${verb}`;
+    }
+    return `2 cliques ou ${shortcutLabel} para ${verb}`;
+  }
+
   private formatIssueCountIdleLabel(effectiveMode: BadgeDisplayMode): string {
     const plural = this.issueCount === 1 ? 'possível ajuste' : 'possíveis ajustes';
+    const actionHint = this.formatActionHint('corrigir');
     if (this.analyzing) {
-      return `Plain Text: verificando erros (pelo menos ${String(this.issueCount)} ${plural}) — 1 clique para ver detalhes, 2 cliques para corrigir`;
+      return `Plain Text: verificando erros (pelo menos ${String(this.issueCount)} ${plural}) — 1 clique para ver detalhes, ${actionHint}`;
     }
     if (effectiveMode === 'partial') {
       const suffix = this.aiDegraded
         ? 'pré-análise por IA indisponível'
         : 'verificação completa pendente';
-      return `Plain Text: pelo menos ${String(this.issueCount)} ${plural} (${suffix}) — 1 clique para ver detalhes, 2 cliques para corrigir`;
+      return `Plain Text: pelo menos ${String(this.issueCount)} ${plural} (${suffix}) — 1 clique para ver detalhes, ${actionHint}`;
     }
-    return `Plain Text: ${String(this.issueCount)} ${plural} — 1 clique para ver detalhes, 2 cliques para corrigir`;
+    return `Plain Text: ${String(this.issueCount)} ${plural} — 1 clique para ver detalhes, ${actionHint}`;
   }
 
   private buildIdleAriaLabel(): string {
@@ -402,9 +429,9 @@ export class TriggerButton {
       return this.formatIssueCountIdleLabel(effectiveMode);
     }
     if (this.analyzing || effectiveMode === 'analyzing') {
-      return 'Plain Text: verificando erros no texto — 1 clique para ver detalhes, 2 cliques para corrigir';
+      return `Plain Text: verificando erros no texto — 1 clique para ver detalhes, ${this.formatActionHint('corrigir')}`;
     }
-    return STATE_ARIA_LABELS.idle;
+    return `Plain Text: 1 clique para ver ajustes, ${this.formatActionHint('revisar')}`;
   }
 
   private syncAriaLabel(): void {

@@ -11,8 +11,11 @@ import {
 } from '@/core/text/text-normalization';
 import {
   CORRECTION_HIGHLIGHT_DURATION_MS,
+  DEFAULT_CORRECTION_SHORTCUT,
+  DOUBLE_CLICK_DEBOUNCE_MS,
   HOVER_CARD_HIDE_DELAY_MS,
   MAX_TEXT_LENGTH_CHARS,
+  MOUSE_SUPPRESSION_WINDOW_MS,
   PREVIEW_MAX_AUTO_RETRY_DELAY_MS,
   PREVIEW_TRANSIENT_BACKOFF_MS,
   REALTIME_AI_PREVIEW_DEBOUNCE_MS,
@@ -20,12 +23,22 @@ import {
   REALTIME_AI_PREVIEW_MIN_CHARS,
   REALTIME_AI_PREVIEW_SENTENCE_END_DEBOUNCE_MS,
   REALTIME_SPELLCHECK_DEBOUNCE_MS,
+  SHORTCUT_HINT_DURATION_MS,
   SUMMARY_CARD_KEEPALIVE_INTERVAL_MS,
   WARMUP_THROTTLE_MS,
   type ColorVisionProfile,
+  type CorrectionShortcutId,
+  type CustomShortcutBinding,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
 import type { PreviewSkipReason, SpellcheckWordSpan } from '@/shared/messages';
+import {
+  formatShortcutHint,
+  isMouseShortcutActive,
+  isTabShortcutActive,
+  matchesCorrectionShortcut,
+  matchesMouseCorrectionShortcut,
+} from '@/shared/shortcut';
 import { STORAGE_KEYS } from '@/shared/storage-schema';
 import {
   detectEligibleField,
@@ -58,6 +71,7 @@ import {
   type IssuePreviewItem,
 } from '@/content/ui/issue-preview-card';
 import { ShadowHost } from '@/content/ui/shadow-host';
+import { ShortcutHintBubble } from '@/content/ui/shortcut-hint-bubble';
 import { StatusPopover } from '@/content/ui/status-popover';
 import { OnboardingTooltip } from '@/content/ui/tooltip';
 import {
@@ -150,6 +164,9 @@ export interface ContentScriptOptions {
   readonly aiPreviewFetcher?: AiPreviewFetcher;
   readonly warmupRequester?: WarmupRequester;
   readonly initialColorVisionProfile?: ColorVisionProfile;
+  readonly initialCorrectionShortcut?: CorrectionShortcutId;
+  readonly initialCustomCorrectionShortcut?: CustomShortcutBinding | null;
+  readonly shortcutHintDurationMs?: number;
   readonly initialRealtimeSpellcheckEnabled?: boolean;
   readonly initialRealtimeAiPreviewEnabled?: boolean;
   readonly initialHasConsent?: boolean;
@@ -424,6 +441,39 @@ interface ResolvedContentRuntimeConfig {
   readonly aiPreviewSentenceEndDebounceMs: number;
   readonly aiPreviewFocusDelayMs: number;
   readonly initialColorVisionProfile: ColorVisionProfile;
+  readonly initialCorrectionShortcut: CorrectionShortcutId;
+  readonly initialCustomCorrectionShortcut: CustomShortcutBinding | null;
+  readonly shortcutHintDurationMs: number;
+}
+
+function serializeCustomShortcut(binding: CustomShortcutBinding | null): string {
+  if (!binding) {
+    return '';
+  }
+  const mods = `${String(binding.ctrlKey)}:${String(binding.altKey)}:${String(binding.shiftKey)}:${String(binding.metaKey)}`;
+  if (binding.kind === 'mouse') {
+    return `mouse:${String(binding.button)}:${mods}`;
+  }
+  return `keyboard:${binding.key}:${binding.code}:${mods}`;
+}
+
+function areCustomShortcutsEqual(
+  left: CustomShortcutBinding | null,
+  right: CustomShortcutBinding | null
+): boolean {
+  return serializeCustomShortcut(left) === serializeCustomShortcut(right);
+}
+
+function resolveShortcutPreferences(options: ContentScriptOptions): {
+  readonly initialCorrectionShortcut: CorrectionShortcutId;
+  readonly initialCustomCorrectionShortcut: CustomShortcutBinding | null;
+  readonly shortcutHintDurationMs: number;
+} {
+  return {
+    initialCorrectionShortcut: options.initialCorrectionShortcut ?? DEFAULT_CORRECTION_SHORTCUT,
+    initialCustomCorrectionShortcut: options.initialCustomCorrectionShortcut ?? null,
+    shortcutHintDurationMs: options.shortcutHintDurationMs ?? SHORTCUT_HINT_DURATION_MS,
+  };
 }
 
 function resolveRuntimePreferences(options: ContentScriptOptions): {
@@ -435,6 +485,9 @@ function resolveRuntimePreferences(options: ContentScriptOptions): {
   readonly aiPreviewSentenceEndDebounceMs: number;
   readonly aiPreviewFocusDelayMs: number;
   readonly initialColorVisionProfile: ColorVisionProfile;
+  readonly initialCorrectionShortcut: CorrectionShortcutId;
+  readonly initialCustomCorrectionShortcut: CustomShortcutBinding | null;
+  readonly shortcutHintDurationMs: number;
 } {
   return {
     highlightDurationMs: options.highlightDurationMs ?? CORRECTION_HIGHLIGHT_DURATION_MS,
@@ -446,6 +499,7 @@ function resolveRuntimePreferences(options: ContentScriptOptions): {
       options.aiPreviewSentenceEndDebounceMs ?? REALTIME_AI_PREVIEW_SENTENCE_END_DEBOUNCE_MS,
     aiPreviewFocusDelayMs: options.aiPreviewFocusDelayMs ?? REALTIME_AI_PREVIEW_FOCUS_DELAY_MS,
     initialColorVisionProfile: options.initialColorVisionProfile ?? 'default',
+    ...resolveShortcutPreferences(options),
   };
 }
 
@@ -476,6 +530,7 @@ class FieldUiController {
   private readonly aiPreviewFetcher: AiPreviewFetcher;
   private readonly warmupRequester: WarmupRequester;
   private readonly highlightDurationMs: number;
+  private readonly shortcutHintDurationMs: number;
   private readonly aiPreviewDebounceMs: number;
   private readonly aiPreviewSentenceEndDebounceMs: number;
   private readonly aiPreviewFocusDelayMs: number;
@@ -485,6 +540,7 @@ class FieldUiController {
   private readonly underlineOverlay: UnderlineOverlay;
   private readonly triggerButton: TriggerButton;
   private readonly tooltip: OnboardingTooltip;
+  private readonly shortcutHint: ShortcutHintBubble;
   private readonly popover: StatusPopover;
   private readonly issueCard: IssuePreviewCard;
   private readonly resizeObserver: ResizeObserver | null;
@@ -499,6 +555,13 @@ class FieldUiController {
   private realtimeSpellcheckEnabled: boolean;
   private realtimeAiPreviewEnabled: boolean;
   private colorVisionProfile: ColorVisionProfile;
+  private correctionShortcut: CorrectionShortcutId;
+  private customCorrectionShortcut: CustomShortcutBinding | null;
+  private lastShortcutTriggeredAtMs = 0;
+  private suppressedMouseButton: number | null = null;
+  private suppressMouseUntilMs = 0;
+  private hasUsedShortcutInSession = false;
+  private shortcutHintShownFields = new WeakSet<EditableFieldElement>();
   private isApplyingChange = false;
   private isSpellcheckInFlight = false;
   private isAiPreviewInFlight = false;
@@ -539,6 +602,7 @@ class FieldUiController {
     this.aiPreviewFetcher = cfg.aiPreviewFetcher;
     this.warmupRequester = cfg.warmupRequester;
     this.highlightDurationMs = cfg.highlightDurationMs;
+    this.shortcutHintDurationMs = cfg.shortcutHintDurationMs;
     this.aiPreviewDebounceMs = cfg.aiPreviewDebounceMs;
     this.aiPreviewSentenceEndDebounceMs = cfg.aiPreviewSentenceEndDebounceMs;
     this.aiPreviewFocusDelayMs = cfg.aiPreviewFocusDelayMs;
@@ -546,6 +610,8 @@ class FieldUiController {
     this.realtimeAiPreviewEnabled = cfg.initialRealtimeAiPreviewEnabled;
     this.hasConsentForActiveProvider = cfg.initialHasConsent;
     this.colorVisionProfile = cfg.initialColorVisionProfile;
+    this.correctionShortcut = cfg.initialCorrectionShortcut;
+    this.customCorrectionShortcut = cfg.initialCustomCorrectionShortcut;
 
     this.onRevisionRequested = this.resolveRevisionHandler(options);
     this.onUndoRequested = this.resolveUndoHandler(options);
@@ -555,28 +621,19 @@ class FieldUiController {
     this.underlineOverlay = ui.underlineOverlay;
     this.triggerButton = ui.triggerButton;
     this.tooltip = ui.tooltip;
+    this.shortcutHint = ui.shortcutHint;
     this.popover = ui.popover;
     this.issueCard = ui.issueCard;
     this.resizeObserver = this.createResizeObserver();
     this.contentMutationObserver = this.createContentMutationObserver();
   }
 
-  private mountShadowUi(options: ContentScriptOptions): {
-    readonly shadowHost: ShadowHost;
-    readonly underlineOverlay: UnderlineOverlay;
-    readonly triggerButton: TriggerButton;
-    readonly tooltip: OnboardingTooltip;
-    readonly popover: StatusPopover;
-    readonly issueCard: IssuePreviewCard;
-  } {
-    const shadowHost = new ShadowHost({
-      doc: this.doc,
-      shadowMode: options.shadowMode ?? resolveDefaultShadowMode(),
-    });
-    const underlineOverlay = new UnderlineOverlay(shadowHost.container, this.doc, this.win);
-    underlineOverlay.setColorVisionProfile(this.colorVisionProfile);
+  private createTriggerButton(
+    container: HTMLElement,
+    underlineOverlay: UnderlineOverlay
+  ): TriggerButton {
     const triggerButton = new TriggerButton(
-      shadowHost.container,
+      container,
       () => {
         void this.handleTriggerDoubleClick();
       },
@@ -589,16 +646,44 @@ class FieldUiController {
       }
     );
     triggerButton.setTheme(underlineOverlay.getTheme());
+    triggerButton.setCorrectionShortcut(this.correctionShortcut, this.customCorrectionShortcut);
+    return triggerButton;
+  }
+
+  private mountShadowUi(options: ContentScriptOptions): {
+    readonly shadowHost: ShadowHost;
+    readonly underlineOverlay: UnderlineOverlay;
+    readonly triggerButton: TriggerButton;
+    readonly tooltip: OnboardingTooltip;
+    readonly shortcutHint: ShortcutHintBubble;
+    readonly popover: StatusPopover;
+    readonly issueCard: IssuePreviewCard;
+  } {
+    const shadowHost = new ShadowHost({
+      doc: this.doc,
+      shadowMode: options.shadowMode ?? resolveDefaultShadowMode(),
+    });
+    const underlineOverlay = new UnderlineOverlay(shadowHost.container, this.doc, this.win);
+    underlineOverlay.setColorVisionProfile(this.colorVisionProfile);
+    const triggerButton = this.createTriggerButton(shadowHost.container, underlineOverlay);
     const tooltip = new OnboardingTooltip(shadowHost.container, this.doc);
-    const popover = this.createPopover(
-      shadowHost.container,
+    const shortcutHint = new ShortcutHintBubble(shadowHost.container, this.doc);
+    const openOptions =
       options.onOpenOptionsRequested ??
-        (() => {
-          void requestOpenOptions();
-        })
-    );
+      (() => {
+        void requestOpenOptions();
+      });
+    const popover = this.createPopover(shadowHost.container, openOptions);
     const issueCard = this.createIssueCard(shadowHost.container);
-    return { shadowHost, underlineOverlay, triggerButton, tooltip, popover, issueCard };
+    return {
+      shadowHost,
+      underlineOverlay,
+      triggerButton,
+      tooltip,
+      shortcutHint,
+      popover,
+      issueCard,
+    };
   }
 
   private createIssueCard(container: HTMLElement): IssuePreviewCard {
@@ -737,6 +822,10 @@ class FieldUiController {
     this.doc.addEventListener('click', this.handleDocumentClick, true);
     this.doc.addEventListener('mousemove', this.handleMouseMove, { passive: true });
     this.doc.addEventListener('pointerdown', this.handleOutsidePointerDown, true);
+    this.doc.addEventListener('mousedown', this.handleDocumentMouseDown, true);
+    this.doc.addEventListener('mouseup', this.handleSuppressedMouseFollowup, true);
+    this.doc.addEventListener('auxclick', this.handleSuppressedMouseFollowup, true);
+    this.doc.addEventListener('contextmenu', this.handleSuppressedMouseFollowup, true);
     this.doc.addEventListener('keydown', this.handleKeyDown, true);
     this.doc.addEventListener('visibilitychange', this.handleVisibilityChange);
     this.win.addEventListener('focus', this.handleWindowFocus);
@@ -783,6 +872,10 @@ class FieldUiController {
         this.isDomainDisabled = publicConfig.isDomainDisabled;
         this.hasSeenTooltip = publicConfig.hasSeenOnboardingTooltip;
         this.hasConsentForActiveProvider = publicConfig.hasConsentForActiveProvider;
+        this.applyCorrectionShortcut(
+          publicConfig.correctionShortcut,
+          publicConfig.customCorrectionShortcut
+        );
         this.applySpellcheckPreferences(
           publicConfig.realtimeSpellcheckEnabled,
           publicConfig.realtimeAiPreviewEnabled,
@@ -798,6 +891,7 @@ class FieldUiController {
       if (this.hasSeenTooltip) {
         this.tooltip.hide();
         this.triggerButton.setDescribedBy(null);
+        this.maybeShowShortcutHintForActiveField();
       }
       if (!this.activeField) {
         this.syncActiveElement();
@@ -805,6 +899,29 @@ class FieldUiController {
     } catch {
       this.hasSeenTooltip = false;
       logSafe('warn', { event: 'onboarding_storage_read_failed' });
+    }
+  }
+
+  private applyCorrectionShortcut(
+    shortcut: CorrectionShortcutId,
+    customBinding: CustomShortcutBinding | null
+  ): void {
+    const unchanged =
+      this.correctionShortcut === shortcut &&
+      areCustomShortcutsEqual(this.customCorrectionShortcut, customBinding);
+    if (unchanged) {
+      return;
+    }
+    this.correctionShortcut = shortcut;
+    this.customCorrectionShortcut = customBinding;
+    this.lastShortcutTriggeredAtMs = 0;
+    this.hasUsedShortcutInSession = false;
+    this.shortcutHintShownFields = new WeakSet<EditableFieldElement>();
+    this.shortcutHint.hide();
+    this.triggerButton.setCorrectionShortcut(shortcut, customBinding);
+    if (this.activeField?.isConnected) {
+      this.refreshOpenIssueCard(this.activeField);
+      this.maybeShowShortcutHintForActiveField();
     }
   }
 
@@ -975,11 +1092,13 @@ class FieldUiController {
     this.lastPreviewBackoffWasTransient = false;
     this.aiPreviewSkipReason = null;
     this.lastAiPreviewedText = '';
+    this.lastShortcutTriggeredAtMs = 0;
     this.triggerButton.setVerifiedClean(false);
     const state = this.triggerButton.getState();
     if (state === 'success' || state === 'error') {
       this.popover.hide();
       this.triggerButton.setState('idle');
+      this.maybeShowShortcutHintForActiveField();
     }
     this.clearCorrectionHighlights();
     this.hideIssueCard();
@@ -1140,12 +1259,18 @@ class FieldUiController {
       return;
     }
     this.schedulePositionUpdate();
+    this.maybeShowShortcutHintForActiveField();
   };
 
   private readonly handleVisibilityChange = (): void => {
-    if (!this.doc.hidden && !this.activeField) {
-      this.syncActiveElement();
+    if (this.doc.hidden) {
+      return;
     }
+    if (!this.activeField) {
+      this.syncActiveElement();
+      return;
+    }
+    this.maybeShowShortcutHintForActiveField();
   };
 
   private readonly handleViewportChange = (): void => {
@@ -1184,6 +1309,7 @@ class FieldUiController {
         });
       }
       this.triggerButton.resetDebounce();
+      this.lastShortcutTriggeredAtMs = 0;
       this.triggerButton.setState('idle');
       this.popover.hide();
       if (!this.hasLoadedPublicConfig) {
@@ -1193,6 +1319,7 @@ class FieldUiController {
     this.updateOverlayPosition();
     if (fieldChanged) {
       this.startInitialFieldChecks(field);
+      this.maybeShowShortcutHintForActiveField();
     }
   }
 
@@ -1204,11 +1331,13 @@ class FieldUiController {
     this.clearCorrectionHighlights();
     this.activeField = null;
     this.lastObservedFieldText = '';
+    this.lastShortcutTriggeredAtMs = 0;
     this.shadowHost.ensureMounted(null);
     this.triggerButton.hide();
     this.triggerButton.setState('idle');
     this.triggerButton.setDescribedBy(null);
     this.tooltip.hide();
+    this.shortcutHint.hide();
     this.popover.hide();
     this.hideIssueCard();
   }
@@ -1794,6 +1923,7 @@ class FieldUiController {
     if (!coords) {
       this.triggerButton.hide();
       this.tooltip.hide();
+      this.shortcutHint.hide();
       this.popover.hide();
       this.hideIssueCard();
       this.underlineOverlay.clear();
@@ -1803,6 +1933,7 @@ class FieldUiController {
 
     this.triggerButton.showAt(coords);
     this.popover.updatePosition(coords, this.win.innerWidth);
+    this.shortcutHint.updatePosition(coords, this.win.innerWidth);
     this.renderActiveUnderlines(this.activeField, rect);
     this.renderActiveHighlights(this.activeField, rect);
     this.syncIssueCardPosition(coords);
@@ -1812,12 +1943,61 @@ class FieldUiController {
       this.triggerButton.getState() === 'idle' &&
       this.issueCard.getMode() !== 'summary'
     ) {
+      this.shortcutHint.hide();
       this.tooltip.show(coords, this.win.innerWidth);
       this.triggerButton.setDescribedBy(this.tooltip.element.id);
     } else {
       this.tooltip.hide();
       this.triggerButton.setDescribedBy(null);
     }
+  }
+
+  private canShowShortcutHintForField(field: EditableFieldElement): boolean {
+    if (
+      this.isDomainDisabled ||
+      this.doc.hidden ||
+      !this.hasSeenTooltip ||
+      this.hasUsedShortcutInSession
+    ) {
+      return false;
+    }
+    return (
+      !this.shortcutHintShownFields.has(field) &&
+      this.triggerButton.isVisible() &&
+      this.triggerButton.getState() === 'idle' &&
+      !this.tooltip.isVisible() &&
+      !this.popover.isVisible() &&
+      !this.issueCard.isVisible()
+    );
+  }
+
+  private maybeShowShortcutHintForActiveField(): void {
+    const field = this.activeField;
+    if (!field?.isConnected || !this.canShowShortcutHintForField(field)) {
+      return;
+    }
+    const label = formatShortcutHint(this.correctionShortcut, this.customCorrectionShortcut);
+    if (!label) {
+      return;
+    }
+    const coords = computeTriggerCoords(
+      field.getBoundingClientRect(),
+      this.win.innerWidth,
+      this.win.innerHeight
+    );
+    if (!coords) {
+      return;
+    }
+    this.shortcutHintShownFields.add(field);
+    this.shortcutHint.show(
+      {
+        label,
+        isMouse: isMouseShortcutActive(this.correctionShortcut, this.customCorrectionShortcut),
+      },
+      coords,
+      this.win.innerWidth,
+      this.shortcutHintDurationMs
+    );
   }
 
   private clearHoverHideTimer(): void {
@@ -1893,6 +2073,34 @@ class FieldUiController {
     }
   }
 
+  private formatHoverFooterHint(): string {
+    const shortcutLabel = formatShortcutHint(
+      this.correctionShortcut,
+      this.customCorrectionShortcut
+    );
+    if (!shortcutLabel) {
+      return 'Dê dois cliques no ícone para corrigir';
+    }
+    const verb = isMouseShortcutActive(this.correctionShortcut, this.customCorrectionShortcut)
+      ? 'use'
+      : 'aperte';
+    return `Dê dois cliques no ícone ou ${verb} ${shortcutLabel} para corrigir`;
+  }
+
+  private formatSummaryApplyHint(): string {
+    const shortcutLabel = formatShortcutHint(
+      this.correctionShortcut,
+      this.customCorrectionShortcut
+    );
+    if (!shortcutLabel) {
+      return 'Dê dois cliques no ícone para aplicar as correções';
+    }
+    const verb = isMouseShortcutActive(this.correctionShortcut, this.customCorrectionShortcut)
+      ? 'use'
+      : 'aperte';
+    return `Dê dois cliques no ícone ou ${verb} ${shortcutLabel} para aplicar as correções`;
+  }
+
   private refreshOpenIssueCard(field: EditableFieldElement): void {
     const mode = this.issueCard.getMode();
     if (mode === 'summary') {
@@ -1909,6 +2117,7 @@ class FieldUiController {
             issueIndex: idx,
             item: buildIssuePreviewItem(this.lastSpellcheckedText, issue),
             theme: this.underlineOverlay.getTheme(),
+            footerHint: this.formatHoverFooterHint(),
           },
           anchorRect,
           this.win.innerWidth,
@@ -1952,11 +2161,13 @@ class FieldUiController {
     ) {
       return;
     }
+    this.shortcutHint.hide();
     this.issueCard.showHover(
       {
         issueIndex: hit.issueIndex,
         item: buildIssuePreviewItem(this.lastSpellcheckedText, hit.issue),
         theme: this.underlineOverlay.getTheme(),
+        footerHint: this.formatHoverFooterHint(),
       },
       hit.rect,
       this.win.innerWidth,
@@ -1974,14 +2185,130 @@ class FieldUiController {
     this.hideIssueCard();
   };
 
-  private readonly handleKeyDown = (event: KeyboardEvent): void => {
-    if (event.key === 'Escape' && this.issueCard.isVisible()) {
-      this.hideIssueCard();
+  private shouldPassThroughTabShortcut(field: EditableFieldElement): boolean {
+    if (!isTabShortcutActive(this.correctionShortcut, this.customCorrectionShortcut)) {
+      return false;
+    }
+    if (this.triggerButton.getState() === 'loading') {
+      return false;
+    }
+    if (this.triggerButton.isVerifiedClean()) {
+      return true;
+    }
+    return readNormalizedFieldText(field).trim().length === 0;
+  }
+
+  private isShortcutEligibleForEvent(event: KeyboardEvent): boolean {
+    if (
+      this.isDomainDisabled ||
+      !this.activeField?.isConnected ||
+      !this.triggerButton.isVisible()
+    ) {
+      return false;
+    }
+    if (!matchesCorrectionShortcut(event, this.correctionShortcut, this.customCorrectionShortcut)) {
+      return false;
+    }
+    const target = resolveEventTarget(event);
+    if (!this.isTargetInsideActiveField(target) && !this.isInsideOwnUi(target)) {
+      return false;
+    }
+    return !this.shouldPassThroughTabShortcut(this.activeField);
+  }
+
+  private triggerRevisionFromShortcut(): void {
+    if (this.triggerButton.getState() === 'loading') {
       return;
+    }
+    const now = Date.now();
+    if (now - this.lastShortcutTriggeredAtMs < DOUBLE_CLICK_DEBOUNCE_MS) {
+      return;
+    }
+    this.lastShortcutTriggeredAtMs = now;
+    this.hasUsedShortcutInSession = true;
+    this.shortcutHint.hide();
+    void this.handleTriggerDoubleClick();
+  }
+
+  private tryHandleCorrectionShortcut(event: KeyboardEvent): boolean {
+    if (!this.isShortcutEligibleForEvent(event)) {
+      return false;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) {
+      this.triggerRevisionFromShortcut();
+    }
+    return true;
+  }
+
+  private isMouseShortcutTargetAllowed(event: MouseEvent): boolean {
+    const target = resolveEventTarget(event);
+    const isPlainRightClick =
+      event.button === 2 && !event.ctrlKey && !event.altKey && !event.metaKey;
+    if (event.button !== 0 && !isPlainRightClick) {
+      return true;
+    }
+    return this.isTargetInsideActiveField(target) || this.isInsideOwnUi(target);
+  }
+
+  private isMouseShortcutEligible(event: MouseEvent): boolean {
+    if (!isMouseShortcutActive(this.correctionShortcut, this.customCorrectionShortcut)) {
+      return false;
+    }
+    if (
+      this.isDomainDisabled ||
+      !this.activeField?.isConnected ||
+      !this.triggerButton.isVisible()
+    ) {
+      return false;
+    }
+    if (
+      !matchesMouseCorrectionShortcut(event, this.correctionShortcut, this.customCorrectionShortcut)
+    ) {
+      return false;
+    }
+    return this.isMouseShortcutTargetAllowed(event);
+  }
+
+  private readonly handleDocumentMouseDown = (event: MouseEvent): void => {
+    if (!this.isMouseShortcutEligible(event)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    this.suppressedMouseButton = event.button;
+    this.suppressMouseUntilMs = Date.now() + MOUSE_SUPPRESSION_WINDOW_MS;
+    this.triggerRevisionFromShortcut();
+  };
+
+  private readonly handleSuppressedMouseFollowup = (event: MouseEvent): void => {
+    if (this.suppressedMouseButton === null) {
+      return;
+    }
+    if (Date.now() > this.suppressMouseUntilMs) {
+      this.suppressedMouseButton = null;
+      return;
+    }
+    if (event.type === 'contextmenu' || event.button === this.suppressedMouseButton) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape') {
+      this.shortcutHint.hide();
+      if (this.issueCard.isVisible()) {
+        this.hideIssueCard();
+        return;
+      }
     }
     if (!this.activeField && !this.isDomainDisabled) {
       this.syncActiveElement();
     }
+    this.tryHandleCorrectionShortcut(event);
   };
 
   private isAiPreviewPendingOrInFlight(): boolean {
@@ -2062,10 +2389,11 @@ class FieldUiController {
       items.length > 0
         ? isAnalyzing
           ? 'Verificando pontuação e concordância com IA...'
-          : 'Dê dois cliques no ícone para aplicar as correções'
+          : this.formatSummaryApplyHint()
         : undefined;
 
     this.tooltip.hide();
+    this.shortcutHint.hide();
     this.triggerButton.setDescribedBy(null);
     this.issueCard.showSummary(
       {
@@ -2151,6 +2479,7 @@ class FieldUiController {
     }
 
     void this.markTooltipSeen();
+    this.shortcutHint.hide();
     this.hideIssueCard();
     this.clearSpellcheckTimers();
     this.spellcheckSeq += 1;
@@ -2276,7 +2605,12 @@ class FieldUiController {
     this.doc.removeEventListener('click', this.handleDocumentClick, true);
     this.doc.removeEventListener('mousemove', this.handleMouseMove);
     this.doc.removeEventListener('pointerdown', this.handleOutsidePointerDown, true);
+    this.doc.removeEventListener('mousedown', this.handleDocumentMouseDown, true);
+    this.doc.removeEventListener('mouseup', this.handleSuppressedMouseFollowup, true);
+    this.doc.removeEventListener('auxclick', this.handleSuppressedMouseFollowup, true);
+    this.doc.removeEventListener('contextmenu', this.handleSuppressedMouseFollowup, true);
     this.doc.removeEventListener('keydown', this.handleKeyDown, true);
+    this.shortcutHint.hide();
     this.doc.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.win.removeEventListener('focus', this.handleWindowFocus);
     this.win.removeEventListener('scroll', this.handleViewportChange, true);

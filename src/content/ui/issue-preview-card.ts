@@ -27,6 +27,7 @@ export interface IssueHoverPayload {
   readonly issueIndex: number;
   readonly item: IssuePreviewItem;
   readonly theme: UnderlineTheme;
+  readonly footerHint?: string;
 }
 
 export type IssueNoticeVariant = 'info' | 'warning';
@@ -247,7 +248,7 @@ export class IssuePreviewCard {
     this.element.style.borderLeftColor = payload.theme.underlineColor;
 
     const entry = createIssueEntryNode(payload.item, payload.theme, this.doc, 'div');
-    const footer = createFooterNode(HOVER_FOOTER_HINT, this.doc);
+    const footer = createFooterNode(payload.footerHint ?? HOVER_FOOTER_HINT, this.doc);
     this.element.replaceChildren(entry, footer);
     this.element.hidden = false;
     this.updateHoverPosition(anchor, viewportWidth, viewportHeight);

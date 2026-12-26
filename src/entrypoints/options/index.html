@@ -222,8 +222,65 @@
         </div>
       </section>
 
+      <section class="card" aria-labelledby="heading-shortcut">
+        <h2 id="heading-shortcut">5. Atalho de Teclado para Correção</h2>
+        <p class="muted">
+          Alternativa rápida aos 2 cliques no ícone flutuante: com o cursor dentro do campo de
+          texto, pressione a tecla escolhida abaixo para aplicar a revisão imediatamente.
+        </p>
+
+        <div class="field-row">
+          <label for="correction-shortcut-select">Tecla de atalho para corrigir</label>
+          <select id="correction-shortcut-select">
+            <option value="Tab">Tab (padrão)</option>
+            <option value="F2">F2</option>
+            <option value="F8">F8</option>
+            <option value="Alt+Enter">Alt + Enter</option>
+            <option value="Ctrl+Shift+Space">Ctrl + Shift + Espaço</option>
+            <option value="Ctrl+Shift+Enter">Ctrl + Shift + Enter</option>
+            <option value="Alt+Shift+R">Alt + Shift + R</option>
+            <option value="custom">Personalizado (qualquer tecla ou botão do mouse)</option>
+            <option value="disabled">Desativado (somente 2 cliques no ícone)</option>
+          </select>
+          <small id="correction-shortcut-description" class="hint"></small>
+        </div>
+
+        <div class="custom-shortcut-box" id="custom-shortcut-box" data-recording="false">
+          <div class="custom-shortcut-header">
+            <div>
+              <strong>Atalho personalizado (teclado ou mouse)</strong>
+              <small class="hint">
+                Configure qualquer tecla, combinação ou botão do mouse reconhecido pelo sistema
+                operacional (ex.: Botão do meio, botões laterais Mouse 4/5, F4, Insert, Ctrl+K).
+              </small>
+            </div>
+            <span id="custom-shortcut-badge" class="shortcut-kbd" data-empty="true">
+              Nenhum definido
+            </span>
+          </div>
+          <div class="custom-shortcut-actions">
+            <button type="button" class="btn btn-primary" id="record-custom-shortcut-btn">
+              Gravar tecla ou botão do mouse
+            </button>
+            <button type="button" class="btn" id="cancel-custom-shortcut-btn" hidden>
+              Cancelar (Esc)
+            </button>
+            <button type="button" class="btn btn-danger" id="clear-custom-shortcut-btn" disabled>
+              Limpar personalizado
+            </button>
+          </div>
+          <p
+            id="custom-shortcut-feedback"
+            class="custom-shortcut-feedback"
+            role="status"
+            aria-live="polite"
+            hidden
+          ></p>
+        </div>
+      </section>
+
       <section class="card" aria-labelledby="heading-domains">
-        <h2 id="heading-domains">5. Sites Desativados</h2>
+        <h2 id="heading-domains">6. Sites Desativados</h2>
         <p class="muted">
           A extensão nunca exibirá o ícone nem processará textos nos domínios listados abaixo
           (incluindo subdomínios).

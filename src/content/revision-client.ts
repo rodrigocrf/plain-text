@@ -20,9 +20,11 @@ import type {
   PreviewSkipReason,
   SpellcheckWordSpan,
 } from '@/shared/messages';
+import { parseCustomShortcutBinding } from '@/shared/shortcut';
 import {
   DEFAULT_EXTENSION_SETTINGS,
   isColorVisionProfile,
+  isCorrectionShortcutId,
   isPlainRecord,
   isProviderId,
   type PublicConfig,
@@ -186,6 +188,10 @@ function parsePublicConfig(raw: unknown): PublicConfig | null {
   const colorVisionProfile = isColorVisionProfile(cfg['colorVisionProfile'])
     ? cfg['colorVisionProfile']
     : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile;
+  const correctionShortcut = isCorrectionShortcutId(cfg['correctionShortcut'])
+    ? cfg['correctionShortcut']
+    : DEFAULT_EXTENSION_SETTINGS.correctionShortcut;
+  const customCorrectionShortcut = parseCustomShortcutBinding(cfg['customCorrectionShortcut']);
 
   return {
     activeProvider: cfg['activeProvider'],
@@ -201,6 +207,8 @@ function parsePublicConfig(raw: unknown): PublicConfig | null {
       DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled
     ),
     colorVisionProfile,
+    correctionShortcut,
+    customCorrectionShortcut,
   };
 }
 
