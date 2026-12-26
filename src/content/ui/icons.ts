@@ -21,6 +21,47 @@ function appendPath(svg: SVGSVGElement, d: string, doc: Document, strokeWidth = 
   svg.appendChild(path);
 }
 
+interface SvgCircleOptions {
+  readonly cx: string;
+  readonly cy: string;
+  readonly r: string;
+  readonly className: string;
+  readonly strokeWidth?: string;
+  readonly filled?: boolean;
+}
+
+function appendCircle(svg: SVGSVGElement, options: SvgCircleOptions, doc: Document): void {
+  const circle = doc.createElementNS(SVG_NS, 'circle');
+  circle.setAttribute('cx', options.cx);
+  circle.setAttribute('cy', options.cy);
+  circle.setAttribute('r', options.r);
+  circle.setAttribute('class', options.className);
+  if (options.filled) {
+    circle.setAttribute('fill', 'currentColor');
+  } else {
+    circle.setAttribute('stroke', 'currentColor');
+    circle.setAttribute('stroke-width', options.strokeWidth ?? '1.8');
+  }
+  svg.appendChild(circle);
+}
+
+export function createCheckingIcon(doc: Document = document): SVGSVGElement {
+  const svg = createSvgRoot('pt-icon pt-checking-icon pt-spin', doc);
+  svg.setAttribute('data-plain-text-checking-icon', 'true');
+  appendCircle(
+    svg,
+    { cx: '8', cy: '8', r: '5.5', className: 'pt-checking-track', strokeWidth: '1.8' },
+    doc
+  );
+  appendPath(svg, 'M8 2.5A5.5 5.5 0 0 1 12.76 10.75', doc, '2');
+  appendCircle(
+    svg,
+    { cx: '8', cy: '8', r: '1.4', className: 'pt-checking-core', filled: true },
+    doc
+  );
+  return svg;
+}
+
 export function createStateIcon(
   state: TriggerVisualState,
   doc: Document = document

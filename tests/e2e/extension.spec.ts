@@ -883,16 +883,27 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
       'A solução mais barata seria instalar 2 cartuchos paralelos, porém, não recomendamos a utilização de insumos paralelos e consequentimente não os vendemos.'
     );
 
-    // Enquanto o Gemini ainda está respondendo, o badge exibe contagem parcial "1+" (nunca "1" fechado)
+    const checkingIcon = page.locator('plain-text-host >> [data-plain-text-checking-icon="true"]');
+
+    // Antes do término da pausa na digitação, o ícone permanece sem spinner de verificação
+    await expect(trigger).not.toHaveAttribute('data-analyzing', 'true');
+    await expect(checkingIcon).toHaveCount(0);
+
+    // Após a pausa na digitação, enquanto o Gemini analisa, o ícone exibe spinner visual + badge parcial "1+"
+    await expect.poll(() => previewCalls, { timeout: 6_000 }).toBe(1);
+    await expect(trigger).toHaveAttribute('data-analyzing', 'true');
+    await expect(checkingIcon).toBeVisible();
+    await expect(trigger).toHaveAttribute('aria-label', /verificando erros/);
     await expect(badge).toHaveText('1+', { timeout: 6_000 });
     await expect(badge).toHaveAttribute('data-badge-mode', 'partial');
-    await expect.poll(() => previewCalls, { timeout: 6_000 }).toBe(1);
     expect(lastRequestSchemaRequired).toEqual(['correctedText']);
 
-    // Libera a resposta da IA -> badge fecha em "3" exato
+    // Libera a resposta da IA -> encerra animação de verificação e badge fecha em "3" exato
     releaseFirstPreview?.();
     await expect(badge).toHaveText('3', { timeout: 6_000 });
     await expect(badge).toHaveAttribute('data-badge-mode', 'final');
+    await expect(trigger).not.toHaveAttribute('data-analyzing', 'true');
+    await expect(checkingIcon).toHaveCount(0);
 
     // Duplo clique aplica instantaneamente do cache em RAM (fonte única) sem nova chamada HTTP
     await trigger.dblclick();

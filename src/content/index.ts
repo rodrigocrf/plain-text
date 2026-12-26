@@ -500,6 +500,7 @@ class FieldUiController {
   private realtimeAiPreviewEnabled: boolean;
   private colorVisionProfile: ColorVisionProfile;
   private isApplyingChange = false;
+  private isSpellcheckInFlight = false;
   private isAiPreviewInFlight = false;
   private lastWarmupAtMs = 0;
   private fieldContentVersion = 0;
@@ -953,7 +954,7 @@ class FieldUiController {
     }
     this.renderActiveUnderlines(field);
     this.triggerButton.setIssueCount(this.currentIssues.length, this.underlineOverlay.getTheme());
-    this.syncTriggerBadgeMode();
+    this.syncTriggerCheckingState();
     this.refreshOpenIssueCard(field);
   }
 
@@ -1235,14 +1236,14 @@ class FieldUiController {
     this.lastPreviewBackoffWasTransient = false;
     this.aiPreviewSkipReason = null;
     this.lastAiPreviewedText = '';
-    this.triggerButton.setAnalyzing(false);
-    this.syncTriggerBadgeMode();
+    this.syncTriggerCheckingState();
   }
 
   private clearSpellcheckState(): void {
     this.clearSpellcheckTimers();
     this.spellcheckSeq += 1;
     this.aiPreviewSeq += 1;
+    this.isSpellcheckInFlight = false;
     this.isAiPreviewInFlight = false;
     this.spellcheckedContentVersion = -1;
     this.aiPreviewedContentVersion = -1;
@@ -1342,6 +1343,8 @@ class FieldUiController {
       this.spellcheckTimer = null;
     }
     const seq = ++this.spellcheckSeq;
+    this.isSpellcheckInFlight = false;
+    this.syncTriggerCheckingState();
     const run = (): void => {
       this.spellcheckTimer = null;
       void this.executeSpellcheck(field, seq);
@@ -1381,19 +1384,33 @@ class FieldUiController {
     return detectSensitiveContent(this.lastObservedFieldText).safe;
   }
 
+  private isActivelyCheckingErrors(): boolean {
+    if (this.isAiPreviewInFlight) {
+      return true;
+    }
+    return !this.canRunAiPreview() && this.isSpellcheckInFlight;
+  }
+
   private resolveTriggerBadgeState(): {
     readonly mode: BadgeDisplayMode;
     readonly degraded: boolean;
   } {
-    if (!this.canRunAiPreview() || this.aiPreviewedContentVersion === this.fieldContentVersion) {
+    if (
+      !this.canRunAiPreview() ||
+      this.aiPreviewedContentVersion === this.fieldContentVersion ||
+      !this.isObservedTextEligibleForAiPreview()
+    ) {
       return { mode: 'final', degraded: false };
     }
-    if (!this.isObservedTextEligibleForAiPreview()) {
-      return { mode: 'final', degraded: false };
-    }
-    if (this.isAiPreviewPendingOrInFlight()) {
+    if (this.isAiPreviewInFlight) {
       return {
         mode: this.currentIssues.length > 0 ? 'partial' : 'analyzing',
+        degraded: false,
+      };
+    }
+    if (this.aiPreviewTimer !== null) {
+      return {
+        mode: this.currentIssues.length > 0 ? 'partial' : 'final',
         degraded: false,
       };
     }
@@ -1401,6 +1418,11 @@ class FieldUiController {
       return { mode: 'partial', degraded: true };
     }
     return { mode: 'final', degraded: false };
+  }
+
+  private syncTriggerCheckingState(): void {
+    this.triggerButton.setAnalyzing(this.isActivelyCheckingErrors());
+    this.syncTriggerBadgeMode();
   }
 
   private syncTriggerBadgeMode(): void {
@@ -1415,14 +1437,12 @@ class FieldUiController {
     }
     this.aiPreviewSeq += 1;
     this.isAiPreviewInFlight = false;
-    this.triggerButton.setAnalyzing(false);
+    this.syncTriggerCheckingState();
     if (!this.canRunAiPreview()) {
-      this.syncTriggerBadgeMode();
       return;
     }
     const effectiveDelayMs = this.resolveEffectiveAiPreviewDelay(delayMs);
     if (effectiveDelayMs === null) {
-      this.syncTriggerBadgeMode();
       return;
     }
     const seq = this.aiPreviewSeq;
@@ -1435,7 +1455,7 @@ class FieldUiController {
       return;
     }
     this.aiPreviewTimer = setTimeout(run, effectiveDelayMs);
-    this.syncTriggerBadgeMode();
+    this.syncTriggerCheckingState();
   }
 
   private isTextSnapshotStillValid(
@@ -1471,6 +1491,37 @@ class FieldUiController {
     );
   }
 
+  private isSpellcheckResultCurrent(
+    field: EditableFieldElement,
+    seq: number,
+    startedVersion: number,
+    analysisText: string
+  ): boolean {
+    return (
+      seq === this.spellcheckSeq &&
+      this.isStillActiveField(field) &&
+      this.aiPreviewedContentVersion !== startedVersion &&
+      this.isTextSnapshotStillValid(field, startedVersion, analysisText)
+    );
+  }
+
+  private async fetchSpellcheckIssues(
+    seq: number,
+    analysisText: string
+  ): Promise<readonly SpellcheckWordSpan[]> {
+    this.isSpellcheckInFlight = true;
+    this.syncTriggerCheckingState();
+    try {
+      return await this.spellcheckFetcher(analysisText);
+    } catch (error) {
+      if (seq === this.spellcheckSeq) {
+        this.isSpellcheckInFlight = false;
+        this.syncTriggerCheckingState();
+      }
+      throw error;
+    }
+  }
+
   private async executeSpellcheck(field: EditableFieldElement, seq: number): Promise<void> {
     if (!this.isStillActiveField(field) || !this.realtimeSpellcheckEnabled) {
       return;
@@ -1480,16 +1531,16 @@ class FieldUiController {
     const prepared = prepareTextForAnalysis(rawText);
     if (!this.isEligibleForOfflineSpellcheck(prepared.analysisText)) {
       this.clearSpellcheckIssuesForText(rawText, startedVersion);
+      this.syncTriggerCheckingState();
       return;
     }
 
-    const issues = await this.spellcheckFetcher(prepared.analysisText);
-    if (
-      seq !== this.spellcheckSeq ||
-      !this.isStillActiveField(field) ||
-      this.aiPreviewedContentVersion === startedVersion ||
-      !this.isTextSnapshotStillValid(field, startedVersion, prepared.analysisText)
-    ) {
+    const issues = await this.fetchSpellcheckIssues(seq, prepared.analysisText);
+    if (seq === this.spellcheckSeq) {
+      this.isSpellcheckInFlight = false;
+    }
+    if (!this.isSpellcheckResultCurrent(field, seq, startedVersion, prepared.analysisText)) {
+      this.syncTriggerCheckingState();
       return;
     }
 
@@ -1556,11 +1607,11 @@ class FieldUiController {
       retryAfterMs > PREVIEW_MAX_AUTO_RETRY_DELAY_MS ||
       this.aiPreviewRetryCountForVersion >= MAX_AI_PREVIEW_AUTO_RETRIES_PER_VERSION
     ) {
-      this.syncTriggerBadgeMode();
+      this.syncTriggerCheckingState();
       return;
     }
     if (!this.isTextSnapshotStillValid(field, startedVersion, normalizedText)) {
-      this.syncTriggerBadgeMode();
+      this.syncTriggerCheckingState();
       return;
     }
     this.aiPreviewRetryCountForVersion += 1;
@@ -1612,7 +1663,7 @@ class FieldUiController {
       return;
     }
     if (!this.isTextSnapshotStillValid(field, startedVersion, analysisText)) {
-      this.syncTriggerBadgeMode();
+      this.syncTriggerCheckingState();
       return;
     }
     this.commitAiPreviewResult(
@@ -1626,27 +1677,34 @@ class FieldUiController {
 
   private async executeAiPreview(field: EditableFieldElement, seq: number): Promise<void> {
     if (!this.canStartAiPreviewNow(field)) {
-      this.syncTriggerBadgeMode();
+      this.syncTriggerCheckingState();
       return;
     }
 
     const startedVersion = this.fieldContentVersion;
     const prepared = prepareTextForAnalysis(captureFieldSnapshot(field).fullText);
     if (!this.isEligibleForAiPreviewText(prepared.analysisText)) {
-      this.syncTriggerBadgeMode();
+      this.syncTriggerCheckingState();
       return;
     }
 
     this.isAiPreviewInFlight = true;
     this.aiPreviewSkipReason = null;
-    this.triggerButton.setAnalyzing(true);
-    this.syncTriggerBadgeMode();
-    const result = await this.aiPreviewFetcher(prepared.analysisText);
+    this.syncTriggerCheckingState();
+    let result: AiPreviewResult;
+    try {
+      result = await this.aiPreviewFetcher(prepared.analysisText);
+    } catch (error) {
+      if (seq === this.aiPreviewSeq) {
+        this.isAiPreviewInFlight = false;
+        this.syncTriggerCheckingState();
+      }
+      throw error;
+    }
     if (seq !== this.aiPreviewSeq || !this.isStillActiveField(field)) {
       return;
     }
     this.isAiPreviewInFlight = false;
-    this.triggerButton.setAnalyzing(false);
     this.applyAiPreviewResponse(field, startedVersion, prepared.analysisText, result);
   }
 
@@ -1676,7 +1734,7 @@ class FieldUiController {
     this.lastSpellcheckedText = text;
     this.spellcheckedContentVersion = version;
     if (unchanged) {
-      this.syncTriggerBadgeMode();
+      this.syncTriggerCheckingState();
       if (this.issueCard.getMode() === 'summary') {
         this.renderSummaryCard(field);
       }
@@ -1689,7 +1747,7 @@ class FieldUiController {
     this.renderActiveUnderlines(field);
     this.triggerButton.setIssueCount(issues.length, this.underlineOverlay.getTheme());
     this.triggerButton.setVerifiedClean(nextClean);
-    this.syncTriggerBadgeMode();
+    this.syncTriggerCheckingState();
     this.refreshOpenIssueCard(field);
   }
 
@@ -1934,7 +1992,7 @@ class FieldUiController {
     if (fieldText.trim().length === 0) {
       return 'Digite um texto para visualizar o que será corrigido.';
     }
-    if (this.isAiPreviewPendingOrInFlight()) {
+    if (this.isAiPreviewPendingOrInFlight() || this.isActivelyCheckingErrors()) {
       return 'Analisando texto para identificar o que será corrigido...';
     }
     if (this.triggerButton.isVerifiedClean()) {
@@ -1998,7 +2056,7 @@ class FieldUiController {
         ? this.lastSpellcheckedText
         : captureFieldSnapshot(field).fullText;
     const items = this.currentIssues.map((span) => buildIssuePreviewItem(sourceText, span));
-    const isAnalyzing = this.isAiPreviewPendingOrInFlight();
+    const isAnalyzing = this.isAiPreviewPendingOrInFlight() || this.isActivelyCheckingErrors();
     const notice = this.resolveSummaryNotice(items.length, isAnalyzing);
     const footerHint =
       items.length > 0
@@ -2095,6 +2153,8 @@ class FieldUiController {
     void this.markTooltipSeen();
     this.hideIssueCard();
     this.clearSpellcheckTimers();
+    this.spellcheckSeq += 1;
+    this.isSpellcheckInFlight = false;
     this.aiPreviewSeq += 1;
     this.isAiPreviewInFlight = false;
     this.triggerButton.setAnalyzing(false);

@@ -58,17 +58,32 @@ export const SHADOW_STYLES = `
 }
 
 .pt-trigger[data-state='idle'][data-analyzing='true'] {
-  border-color: #14b8a6;
-  animation: pt-preview-pulse 1.2s ease-in-out infinite;
+  color: var(--pt-checking-color, #0369a1);
+  background: var(--pt-checking-surface-bg, #f0f9ff);
+  border: 1.5px solid var(--pt-checking-border, #0284c7);
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.14),
+    0 0 0 2px var(--pt-checking-ring, rgba(2, 132, 199, 0.3));
+  animation: pt-preview-pulse 1.15s ease-in-out infinite;
+}
+
+.pt-trigger[data-state='idle'][data-analyzing='true']:hover {
+  background: var(--pt-checking-surface-bg, #f0f9ff);
+  border-color: var(--pt-checking-border, #0284c7);
+  transform: scale(1.06);
 }
 
 @keyframes pt-preview-pulse {
   0%,
   100% {
-    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+    box-shadow:
+      0 2px 6px rgba(15, 23, 42, 0.14),
+      0 0 0 1.5px var(--pt-checking-ring, rgba(2, 132, 199, 0.24));
   }
   50% {
-    box-shadow: 0 0 0 2.5px rgba(20, 184, 166, 0.55);
+    box-shadow:
+      0 2px 6px rgba(15, 23, 42, 0.14),
+      0 0 0 3.5px var(--pt-checking-ring, rgba(2, 132, 199, 0.42));
   }
 }
 
@@ -131,8 +146,8 @@ export const SHADOW_STYLES = `
 }
 
 .pt-trigger-badge[data-badge-mode='analyzing'] {
-  background-color: #0f766e;
-  color: #ffffff;
+  background-color: var(--pt-checking-badge-bg, #0369a1);
+  color: var(--pt-checking-badge-text, #ffffff);
   letter-spacing: -0.5px;
   animation: pt-badge-breathe 1.1s ease-in-out infinite;
 }
@@ -242,12 +257,42 @@ export const SHADOW_STYLES = `
   animation: pt-rotate 850ms linear infinite;
 }
 
+.pt-checking-track {
+  opacity: 0.24;
+}
+
+.pt-checking-core {
+  animation: pt-checking-core-pulse 1.15s ease-in-out infinite;
+}
+
+@keyframes pt-checking-core-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 @keyframes pt-rotate {
   from {
     transform: rotate(0deg);
   }
   to {
     transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pt-trigger[data-state='idle'][data-analyzing='true'],
+  .pt-trigger-badge[data-badge-mode='analyzing'],
+  .pt-checking-core {
+    animation: none;
+  }
+
+  .pt-checking-icon.pt-spin {
+    animation-duration: 2.4s;
   }
 }
 

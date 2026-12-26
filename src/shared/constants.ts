@@ -58,6 +58,12 @@ export interface UnderlineTheme {
   readonly cleanBorder: string;
   readonly cleanIconColor: string;
   readonly cleanRing: string;
+  readonly checkingColor: string;
+  readonly checkingSurfaceBg: string;
+  readonly checkingBorder: string;
+  readonly checkingRing: string;
+  readonly checkingBadgeBg: string;
+  readonly checkingBadgeText: string;
   readonly pattern: 'solid' | 'dashed';
 }
 
@@ -86,6 +92,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     cleanBorder: '#16a34a',
     cleanIconColor: '#15803d',
     cleanRing: 'rgba(22, 163, 74, 0.22)',
+    checkingColor: '#0369a1',
+    checkingSurfaceBg: '#f0f9ff',
+    checkingBorder: '#0284c7',
+    checkingRing: 'rgba(2, 132, 199, 0.30)',
+    checkingBadgeBg: '#0369a1',
+    checkingBadgeText: '#ffffff',
     pattern: 'solid',
   },
   protanopia: {
@@ -104,6 +116,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     cleanBorder: '#d97706',
     cleanIconColor: '#b45309',
     cleanRing: 'rgba(217, 119, 6, 0.24)',
+    checkingColor: '#0f766e',
+    checkingSurfaceBg: '#f0fdfa',
+    checkingBorder: '#0d9488',
+    checkingRing: 'rgba(13, 148, 136, 0.30)',
+    checkingBadgeBg: '#0f766e',
+    checkingBadgeText: '#ffffff',
     pattern: 'solid',
   },
   deuteranopia: {
@@ -122,6 +140,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     cleanBorder: '#ea580c',
     cleanIconColor: '#c2410c',
     cleanRing: 'rgba(234, 88, 12, 0.24)',
+    checkingColor: '#6d28d9',
+    checkingSurfaceBg: '#f5f3ff',
+    checkingBorder: '#7c3aed',
+    checkingRing: 'rgba(124, 58, 237, 0.28)',
+    checkingBadgeBg: '#6d28d9',
+    checkingBadgeText: '#ffffff',
     pattern: 'solid',
   },
   tritanopia: {
@@ -140,6 +164,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     cleanBorder: '#0d9488',
     cleanIconColor: '#0f766e',
     cleanRing: 'rgba(13, 148, 136, 0.24)',
+    checkingColor: '#334155',
+    checkingSurfaceBg: '#f1f5f9',
+    checkingBorder: '#475569',
+    checkingRing: 'rgba(71, 85, 105, 0.28)',
+    checkingBadgeBg: '#334155',
+    checkingBadgeText: '#ffffff',
     pattern: 'solid',
   },
   achromatopsia: {
@@ -159,6 +189,12 @@ export const COLOR_VISION_THEMES: Readonly<Record<ColorVisionProfile, UnderlineT
     cleanBorder: '#111827',
     cleanIconColor: '#111827',
     cleanRing: 'rgba(17, 24, 39, 0.22)',
+    checkingColor: '#111827',
+    checkingSurfaceBg: '#e2e8f0',
+    checkingBorder: '#111827',
+    checkingRing: 'rgba(17, 24, 39, 0.28)',
+    checkingBadgeBg: '#334155',
+    checkingBadgeText: '#ffffff',
     pattern: 'dashed',
   },
 };

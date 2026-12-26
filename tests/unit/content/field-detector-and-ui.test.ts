@@ -1659,4 +1659,210 @@ describe('field-detector e UI em Shadow DOM', () => {
       cleanup();
     }
   });
+
+  it('exibe identificação visual de verificação no ícone apenas após a pausa na digitação, interrompe se o usuário voltar a digitar e limpa ao concluir', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = '';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const pendingResolvers: Array<
+      (res: {
+        readonly source: 'ai';
+        readonly issues: readonly { readonly start: number; readonly end: number }[];
+      }) => void
+    > = [];
+
+    const aiPreviewSpy = vi.fn(
+      () =>
+        new Promise<{
+          readonly source: 'ai';
+          readonly issues: readonly { readonly start: number; readonly end: number }[];
+        }>((resolve) => {
+          pendingResolvers.push(resolve);
+        })
+    );
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialColorVisionProfile: 'deuteranopia',
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 60,
+      aiPreviewDebounceMs: 80,
+      aiPreviewSentenceEndDebounceMs: 60,
+      spellcheckFetcher: () => Promise.resolve([]),
+      aiPreviewFetcher: aiPreviewSpy,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+      const cleanBadge = requireHtmlElement(shadow, '[data-plain-text-clean-badge="true"]');
+
+      // 1. Durante a digitação ativa (antes da pausa), o ícone permanece calmo sem spinner nem badge "…"
+      textarea.value = 'Aceito mas';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(trigger.getAttribute('data-analyzing')).toBeNull();
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).toBeNull();
+      expect(badge.hidden).toBe(true);
+
+      // 2. Após a pausa na digitação, a verificação inicia e o ícone exibe spinner + estilo temático + badge "…"
+      await vi.waitFor(() => {
+        expect(aiPreviewSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(trigger.getAttribute('data-analyzing')).toBe('true');
+      expect(trigger.getAttribute('data-color-profile')).toBe('deuteranopia');
+      expect(trigger.getAttribute('data-checking-color')).toBe('#6d28d9');
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).not.toBeNull();
+      expect(badge.hidden).toBe(false);
+      expect(badge.textContent).toBe('…');
+      expect(badge.getAttribute('data-badge-mode')).toBe('analyzing');
+      expect(cleanBadge.hidden).toBe(true);
+      expect(trigger.getAttribute('aria-label')).toContain('verificando erros');
+      expect(trigger.title).toContain('verificando erros');
+
+      // 3. Se o usuário voltar a digitar durante a verificação, o indicador de verificação é cancelado imediatamente
+      textarea.value = 'Aceito, mas não concordo.';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(trigger.getAttribute('data-analyzing')).toBeNull();
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).toBeNull();
+      expect(badge.hidden).toBe(true);
+
+      // Resposta antiga da 1ª chamada é descartada sem reativar nem alterar estado
+      pendingResolvers[0]?.({ source: 'ai', issues: [{ start: 0, end: 6 }] });
+
+      // 4. Após nova pausa (fim de frase), o indicador volta a aparecer e transita para texto sem erros ao concluir
+      await vi.waitFor(() => {
+        expect(aiPreviewSpy).toHaveBeenCalledTimes(2);
+      });
+      expect(trigger.getAttribute('data-analyzing')).toBe('true');
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).not.toBeNull();
+
+      pendingResolvers[1]?.({ source: 'ai', issues: [] });
+      await vi.waitFor(() => {
+        expect(trigger.getAttribute('data-analyzing')).toBeNull();
+      });
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).toBeNull();
+      expect(badge.hidden).toBe(true);
+      expect(trigger.getAttribute('data-clean')).toBe('true');
+      expect(cleanBadge.hidden).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('mantém spinner de verificação no ícone junto ao badge parcial (1+) e também exibe identificação visual na verificação somente offline', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Texto com corrije e virgula errada.';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    let resolveAi:
+      | ((res: {
+          readonly source: 'ai';
+          readonly issues: readonly { readonly start: number; readonly end: number }[];
+        }) => void)
+      | undefined;
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const cleanupAiMode = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: true,
+      initialRealtimeAiPreviewEnabled: true,
+      aiPreviewFocusDelayMs: 30,
+      aiPreviewDebounceMs: 30,
+      spellcheckFetcher: () => Promise.resolve([{ start: 10, end: 17 }]),
+      aiPreviewFetcher: () =>
+        new Promise((resolve) => {
+          resolveAi = resolve;
+        }),
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+
+      // Quando offline já encontrou 1 erro e a IA está verificando após a pausa: ícone animado + badge "1+"
+      await vi.waitFor(() => {
+        expect(trigger.getAttribute('data-analyzing')).toBe('true');
+      });
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).not.toBeNull();
+      expect(badge.hidden).toBe(false);
+      expect(badge.textContent).toBe('1+');
+      expect(badge.getAttribute('data-badge-mode')).toBe('partial');
+      expect(trigger.getAttribute('aria-label')).toContain('verificando erros');
+      expect(trigger.getAttribute('aria-label')).toContain('1 possível ajuste');
+
+      resolveAi?.({
+        source: 'ai',
+        issues: [
+          { start: 10, end: 17 },
+          { start: 20, end: 27 },
+        ],
+      });
+      await vi.waitFor(() => {
+        expect(trigger.getAttribute('data-analyzing')).toBeNull();
+      });
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).toBeNull();
+      expect(badge.textContent).toBe('2');
+      expect(badge.getAttribute('data-badge-mode')).toBe('final');
+    } finally {
+      cleanupAiMode();
+    }
+
+    // Modo somente offline (sem IA em tempo real): exibe indicador visual enquanto spellcheckFetcher roda após pausa
+    let resolveOffline:
+      ((spans: readonly { readonly start: number; readonly end: number }[]) => void) | undefined;
+    const offlineOnlySpy = vi.fn(
+      () =>
+        new Promise<readonly { readonly start: number; readonly end: number }[]>((resolve) => {
+          resolveOffline = resolve;
+        })
+    );
+    const cleanupOffline = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialHasConsent: false,
+      initialRealtimeAiPreviewEnabled: false,
+      spellcheckFetcher: offlineOnlySpy,
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      textarea.value = 'Texto com corrije';
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      const badge = requireHtmlElement(shadow, '[data-plain-text-badge="true"]');
+
+      await vi.waitFor(() => {
+        expect(offlineOnlySpy).toHaveBeenCalledTimes(1);
+      });
+      expect(trigger.getAttribute('data-analyzing')).toBe('true');
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).not.toBeNull();
+      expect(trigger.getAttribute('aria-label')).toContain('verificando erros');
+      expect(badge.hidden).toBe(true);
+
+      resolveOffline?.([{ start: 10, end: 17 }]);
+      await vi.waitFor(() => {
+        expect(trigger.getAttribute('data-analyzing')).toBeNull();
+      });
+      expect(shadow.querySelector('[data-plain-text-checking-icon="true"]')).toBeNull();
+      expect(badge.hidden).toBe(false);
+      expect(badge.textContent).toBe('1');
+      expect(badge.getAttribute('data-badge-mode')).toBe('final');
+    } finally {
+      cleanupOffline();
+    }
+  });
 });
