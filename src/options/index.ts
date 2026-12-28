@@ -1,6 +1,7 @@
 import {
   COLOR_VISION_THEMES,
   CORRECTION_SHORTCUT_SPECS,
+  PROTOCOL_VERSION,
   type ColorVisionProfile,
   type CorrectionShortcutId,
   type CustomShortcutBinding,
@@ -193,7 +194,17 @@ class OptionsController {
     }
   }
 
+  private bindEditorButton(): void {
+    const openEditorBtn = this.doc.getElementById('open-editor-from-options-btn');
+    if (openEditorBtn instanceof HTMLButtonElement) {
+      openEditorBtn.addEventListener('click', () => {
+        void this.handleOpenStandaloneEditor();
+      });
+    }
+  }
+
   private bindEvents(): void {
+    this.bindEditorButton();
     this.els.geminiRadio.addEventListener('change', () => {
       void this.handleProviderChange('gemini');
     });
@@ -363,6 +374,18 @@ class OptionsController {
     this.settings = next;
     this.render();
     this.showStatus(message, 'success');
+  }
+
+  private async handleOpenStandaloneEditor(): Promise<void> {
+    try {
+      await chrome.runtime.sendMessage({
+        type: 'OPEN_EDITOR',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: crypto.randomUUID(),
+      });
+    } catch {
+      logSafe('warn', { event: 'options_open_editor_failed' });
+    }
   }
 
   private async handleProviderChange(providerId: ProviderId): Promise<void> {

@@ -77,6 +77,8 @@ export default tseslint.config(
             '@/content/*',
             '@/providers/*',
             '@/options/*',
+            '@/editor/*',
+            '@/popup/*',
             '@/entrypoints/*',
           ],
         },
@@ -95,7 +97,7 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: ['@/content/*', '@/options/*', '@/entrypoints/*'],
+          patterns: ['@/content/*', '@/options/*', '@/editor/*', '@/popup/*', '@/entrypoints/*'],
         },
       ],
     },
@@ -106,7 +108,7 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: ['@/content/*', '@/options/*', '@/entrypoints/*'],
+          patterns: ['@/content/*', '@/options/*', '@/editor/*', '@/popup/*', '@/entrypoints/*'],
         },
       ],
     },
@@ -117,7 +119,14 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: ['@/background/*', '@/providers/*', '@/options/*', '@/entrypoints/*'],
+          patterns: [
+            '@/background/*',
+            '@/providers/*',
+            '@/options/*',
+            '@/editor/*',
+            '@/popup/*',
+            '@/entrypoints/*',
+          ],
         },
       ],
     },
@@ -128,7 +137,50 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: ['@/background/*', '@/content/*', '@/providers/*', '@/entrypoints/*'],
+          patterns: [
+            '@/background/*',
+            '@/content/*',
+            '@/providers/*',
+            '@/editor/*',
+            '@/popup/*',
+            '@/entrypoints/*',
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/editor/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            '@/background/*',
+            '@/content/*',
+            '@/providers/*',
+            '@/options/*',
+            '@/popup/*',
+            '@/entrypoints/*',
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/popup/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            '@/background/*',
+            '@/content/*',
+            '@/providers/*',
+            '@/options/*',
+            '@/editor/*',
+            '@/entrypoints/*',
+          ],
         },
       ],
     },

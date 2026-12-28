@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Plain Text — Editor de Texto PT-BR</title>
+    <link rel="stylesheet" href="../../editor/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell" id="editor-app-shell">
+      <header class="topbar" aria-label="Cabeçalho do documento">
+        <div class="topbar-left">
+          <button
+            type="button"
+            class="btn btn-ghost"
+            id="toggle-docs-panel-btn"
+            aria-pressed="false"
+            title="Mostrar ou ocultar textos salvos localmente"
+          >
+            <span>Meus textos</span>
+            <span class="docs-count-pill" id="saved-docs-count">0</span>
+          </button>
+          <img
+            src="/icons/icon-32.png"
+            alt=""
+            width="28"
+            height="28"
+            class="brand-icon"
+            aria-hidden="true"
+          />
+          <label class="sr-only" for="document-title-input">Título do documento</label>
+          <input
+            type="text"
+            id="document-title-input"
+            class="title-input"
+            value="Documento sem título"
+            placeholder="Documento sem título"
+            maxlength="120"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" class="btn btn-ghost" id="new-doc-btn" title="Novo documento">
+            Novo
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost"
+            id="import-file-btn"
+            title="Abrir arquivo .txt ou .md do computador"
+          >
+            Abrir
+          </button>
+          <input
+            type="file"
+            id="import-file-input"
+            accept=".txt,.md,.markdown,text/plain,text/markdown"
+            hidden
+          />
+
+          <button type="button" class="btn btn-primary" id="revise-btn">
+            <span id="revise-btn-label">Corrigir texto</span>
+            <span class="revise-badge" id="revise-issue-badge" hidden>0</span>
+          </button>
+
+          <button type="button" class="btn btn-ghost" id="undo-revision-btn" hidden>
+            Desfazer correção
+          </button>
+
+          <div class="export-dropdown" id="export-dropdown">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              id="export-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >
+              Salvar / Exportar ▾
+            </button>
+            <div class="export-menu" id="export-menu" role="menu" hidden>
+              <p class="export-menu-heading">Salvar no computador</p>
+              <button type="button" class="export-item" role="menuitem" data-export-format="pdf">
+                <strong>PDF (.pdf)</strong>
+                <small>Documento pronto para envio e impressão</small>
+              </button>
+              <button type="button" class="export-item" role="menuitem" data-export-format="docx">
+                <strong>Word (.docx)</strong>
+                <small>Compatível com Word, LibreOffice e Google Docs</small>
+              </button>
+              <button type="button" class="export-item" role="menuitem" data-export-format="txt">
+                <strong>Texto simples (.txt)</strong>
+                <small>Compatibilidade universal sem formatação</small>
+              </button>
+              <button type="button" class="export-item" role="menuitem" data-export-format="md">
+                <strong>Markdown (.md)</strong>
+                <small>Ideal para Notion, Obsidian e documentação</small>
+              </button>
+              <button type="button" class="export-item" role="menuitem" data-export-format="html">
+                <strong>Página Web (.html)</strong>
+                <small>Documento formatado autocontido</small>
+              </button>
+              <hr class="export-divider" />
+              <button type="button" class="export-item" role="menuitem" id="copy-plain-btn">
+                <strong>Copiar texto</strong>
+                <small>Copia todo o conteúdo para a área de transferência</small>
+              </button>
+              <button type="button" class="export-item" role="menuitem" id="print-doc-btn">
+                <strong>Imprimir…</strong>
+                <small>Abre diálogo de impressão do navegador</small>
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-ghost"
+            id="toggle-review-panel-btn"
+            aria-pressed="true"
+            title="Mostrar ou ocultar painel de revisão"
+          >
+            Revisão
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost"
+            id="open-options-btn"
+            title="Configurações e Privacidade"
+          >
+            Configurações
+          </button>
+        </div>
+      </header>
+
+      <div class="toolbar" role="toolbar" aria-label="Formatação de texto">
+        <div class="toolbar-group">
+          <button
+            type="button"
+            class="tool-btn"
+            id="cmd-undo"
+            data-editor-action="undo"
+            title="Desfazer (Ctrl+Z)"
+            aria-label="Desfazer"
+          >
+            ↶
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            id="cmd-redo"
+            data-editor-action="redo"
+            title="Refazer (Ctrl+Y)"
+            aria-label="Refazer"
+          >
+            ↷
+          </button>
+        </div>
+
+        <span class="toolbar-sep" aria-hidden="true"></span>
+
+        <div class="toolbar-group">
+          <label class="sr-only" for="block-format-select">Estilo de parágrafo</label>
+          <select id="block-format-select" class="tool-select" title="Estilo do parágrafo">
+            <option value="p">Texto normal</option>
+            <option value="h1">Título 1</option>
+            <option value="h2">Título 2</option>
+            <option value="h3">Título 3</option>
+            <option value="blockquote">Citação</option>
+          </select>
+
+          <label class="tool-label" for="font-family-select">Fonte</label>
+          <select
+            id="font-family-select"
+            class="tool-select tool-select--font"
+            title="Tipo de fonte (aplica à seleção ou ao documento)"
+            aria-label="Tipo de fonte"
+          >
+            <option value="system">Sistema (Padrão)</option>
+            <option value="arial">Arial</option>
+            <option value="calibri">Calibri / Segoe UI</option>
+            <option value="verdana">Verdana</option>
+            <option value="georgia">Georgia</option>
+            <option value="times">Times New Roman</option>
+            <option value="garamond">Garamond</option>
+            <option value="courier">Courier New</option>
+            <option value="consolas">Consolas</option>
+          </select>
+
+          <label class="tool-label" for="font-size-select">Tam.</label>
+          <div class="font-size-stepper">
+            <button
+              type="button"
+              class="tool-btn tool-btn--step"
+              id="font-size-dec-btn"
+              title="Diminuir tamanho da fonte"
+              aria-label="Diminuir tamanho da fonte"
+            >
+              A-
+            </button>
+            <select
+              id="font-size-select"
+              class="tool-select tool-select--size"
+              title="Tamanho da fonte em pt (aplica à seleção ou ao documento)"
+              aria-label="Tamanho da fonte"
+            >
+              <option value="10">10 pt</option>
+              <option value="11">11 pt</option>
+              <option value="12" selected>12 pt</option>
+              <option value="14">14 pt</option>
+              <option value="16">16 pt</option>
+              <option value="18">18 pt</option>
+              <option value="20">20 pt</option>
+              <option value="24">24 pt</option>
+              <option value="28">28 pt</option>
+              <option value="32">32 pt</option>
+              <option value="36">36 pt</option>
+            </select>
+            <button
+              type="button"
+              class="tool-btn tool-btn--step"
+              id="font-size-inc-btn"
+              title="Aumentar tamanho da fonte"
+              aria-label="Aumentar tamanho da fonte"
+            >
+              A+
+            </button>
+          </div>
+        </div>
+
+        <span class="toolbar-sep" aria-hidden="true"></span>
+
+        <div class="toolbar-group">
+          <button
+            type="button"
+            class="tool-btn tool-btn--bold"
+            data-cmd="bold"
+            aria-pressed="false"
+            title="Negrito (Ctrl+B)"
+            aria-label="Negrito"
+          >
+            N
+          </button>
+          <button
+            type="button"
+            class="tool-btn tool-btn--italic"
+            data-cmd="italic"
+            aria-pressed="false"
+            title="Itálico (Ctrl+I)"
+            aria-label="Itálico"
+          >
+            I
+          </button>
+          <button
+            type="button"
+            class="tool-btn tool-btn--underline"
+            data-cmd="underline"
+            aria-pressed="false"
+            title="Sublinhado (Ctrl+U)"
+            aria-label="Sublinhado"
+          >
+            S
+          </button>
+          <button
+            type="button"
+            class="tool-btn tool-btn--strike"
+            data-cmd="strikeThrough"
+            aria-pressed="false"
+            title="Tachado"
+            aria-label="Tachado"
+          >
+            T
+          </button>
+        </div>
+
+        <span class="toolbar-sep" aria-hidden="true"></span>
+
+        <div class="toolbar-group">
+          <button
+            type="button"
+            class="tool-btn"
+            data-align="left"
+            aria-pressed="true"
+            title="Alinhar à esquerda"
+            aria-label="Alinhar à esquerda"
+          >
+            ☰
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            data-align="center"
+            aria-pressed="false"
+            title="Centralizar"
+            aria-label="Centralizar"
+          >
+            ≡
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            data-align="right"
+            aria-pressed="false"
+            title="Alinhar à direita"
+            aria-label="Alinhar à direita"
+          >
+            ☷
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            data-align="justify"
+            aria-pressed="false"
+            title="Justificar"
+            aria-label="Justificar"
+          >
+            ▤
+          </button>
+        </div>
+
+        <span class="toolbar-sep" aria-hidden="true"></span>
+
+        <div class="toolbar-group">
+          <button
+            type="button"
+            class="tool-btn"
+            data-cmd="insertUnorderedList"
+            aria-pressed="false"
+            title="Lista com marcadores"
+            aria-label="Lista com marcadores"
+          >
+            •≡
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            data-cmd="insertOrderedList"
+            aria-pressed="false"
+            title="Lista numerada"
+            aria-label="Lista numerada"
+          >
+            1.
+          </button>
+          <button
+            type="button"
+            class="tool-btn"
+            id="cmd-clear-format"
+            data-cmd="removeFormat"
+            title="Limpar formatação"
+            aria-label="Limpar formatação"
+          >
+            Tx
+          </button>
+        </div>
+      </div>
+
+      <div id="editor-banner" class="editor-banner" role="status" aria-live="polite" hidden>
+        <div class="banner-main">
+          <span id="editor-banner-text"></span>
+          <progress
+            id="editor-progress-bar"
+            class="banner-progress"
+            max="100"
+            value="0"
+            hidden
+          ></progress>
+        </div>
+        <div class="banner-actions">
+          <button type="button" class="btn-mini" id="banner-cancel-btn" hidden>Cancelar</button>
+          <button type="button" class="btn-mini" id="banner-undo-btn" hidden>Desfazer</button>
+          <button type="button" class="btn-mini" id="banner-options-btn" hidden>
+            Configurações
+          </button>
+          <button
+            type="button"
+            class="banner-close-btn"
+            id="banner-close-btn"
+            aria-label="Fechar aviso"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+
+      <div class="workspace">
+        <aside class="docs-panel" id="documents-panel" aria-label="Meus textos salvos" hidden>
+          <div class="docs-panel-header">
+            <h2>Meus textos</h2>
+            <button type="button" class="btn-link" id="clear-saved-docs-btn" hidden>
+              Limpar tudo
+            </button>
+          </div>
+
+          <label class="docs-autosave-toggle">
+            <input type="checkbox" id="autosave-toggle" checked />
+            <span>
+              <strong>Salvar automaticamente</strong>
+              <small>Apenas localmente neste navegador (IndexedDB)</small>
+            </span>
+          </label>
+
+          <p class="docs-empty" id="saved-docs-empty">
+            Nenhum texto salvo ainda. Comece a escrever para salvar automaticamente.
+          </p>
+
+          <ul class="docs-list" id="saved-docs-list" hidden></ul>
+        </aside>
+
+        <main class="canvas-viewport" id="canvas-viewport">
+          <div class="paper-sheet" id="paper-sheet" data-font="system" data-size-pt="12">
+            <div
+              id="editor-canvas"
+              class="editor-canvas"
+              contenteditable="true"
+              role="textbox"
+              aria-multiline="true"
+              aria-label="Área de edição de texto"
+              spellcheck="false"
+              data-placeholder="Comece a digitar ou cole seu texto de qualquer tamanho aqui..."
+            >
+              <p><br /></p>
+            </div>
+          </div>
+        </main>
+
+        <aside class="review-panel" id="review-panel" aria-label="Painel de revisão">
+          <div class="review-panel-header">
+            <h2>Revisão PT-BR</h2>
+            <span class="review-count-pill" id="review-count-pill">0 ajustes</span>
+          </div>
+
+          <p class="review-provider-status" id="review-provider-status">
+            Carregando status do revisor...
+          </p>
+
+          <p class="review-notice" id="review-notice" hidden></p>
+
+          <div class="review-empty" id="review-empty-state">
+            Digite ou cole seu texto para ver sugestões em tempo real e clique em
+            <strong>Corrigir texto</strong> para revisão completa por IA.
+          </div>
+
+          <ul class="review-issue-list" id="review-issue-list" hidden></ul>
+
+          <div class="review-panel-footer">
+            <button type="button" class="btn btn-primary btn-block" id="panel-revise-all-btn">
+              Corrigir todo o texto
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      <footer class="statusbar" aria-label="Estatísticas do documento">
+        <div class="statusbar-metrics" id="document-stats">
+          0 palavras • 0 caracteres • 0 parágrafos
+        </div>
+        <div class="statusbar-right">
+          <span class="statusbar-proofread" id="proofread-status-label">Pronto</span>
+          <span
+            class="statusbar-privacy"
+            id="save-status-label"
+            title="Armazenamento 100% local neste navegador (sem nuvem)"
+          >
+            Salvamento local ativo
+          </span>
+        </div>
+      </footer>
+    </div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,10 +1,19 @@
 import { createRevisionError } from '@/core/errors/app-error';
+import { EditorDraftStore } from '@/background/editor-draft-store';
 import { routeRuntimeMessage, type MessageRouterDeps } from '@/background/message-router';
 import { ChromeSessionRateLimitStore, SlidingWindowRateLimiter } from '@/background/rate-limiter';
 import { RevisionService } from '@/background/revision-service';
 import { SpellcheckService } from '@/background/spellcheck-service';
 import { ChromeStorageService } from '@/background/storage-service';
 import { logSafe } from '@/shared/logger';
+
+async function openStandaloneEditorTab(handoffToken?: string): Promise<void> {
+  const baseUrl = chrome.runtime.getURL('editor.html');
+  const targetUrl = handoffToken
+    ? `${baseUrl}?handoff=${encodeURIComponent(handoffToken)}`
+    : baseUrl;
+  await chrome.tabs.create({ url: targetUrl });
+}
 
 function createDefaultRouterDeps(): MessageRouterDeps {
   const storage = new ChromeStorageService();
@@ -13,6 +22,7 @@ function createDefaultRouterDeps(): MessageRouterDeps {
   });
   const revisionService = new RevisionService({ storage, rateLimiter });
   const spellcheckService = new SpellcheckService({ storage });
+  const editorDraftStore = new EditorDraftStore();
 
   return {
     runtimeId: chrome.runtime.id,
@@ -20,7 +30,9 @@ function createDefaultRouterDeps(): MessageRouterDeps {
     storage,
     revisionService,
     spellcheckService,
+    editorDraftStore,
     openOptionsPage: () => chrome.runtime.openOptionsPage(),
+    openEditorPage: openStandaloneEditorTab,
   };
 }
 
@@ -29,10 +41,6 @@ export function registerBackgroundListeners(): void {
 
   chrome.runtime.onInstalled.addListener((details) => {
     logSafe('info', { event: `extension_installed_${details.reason}` });
-  });
-
-  chrome.action.onClicked.addListener(() => {
-    void chrome.runtime.openOptionsPage();
   });
 
   chrome.runtime.onMessage.addListener((rawMsg: unknown, sender, sendResponse) => {

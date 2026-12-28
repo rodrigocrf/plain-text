@@ -1,14 +1,19 @@
 import { createRevisionError } from '@/core/errors/app-error';
+import { detectSensitiveContent } from '@/core/security/sensitive-content';
 import { isSupportedPageOrigin } from '@/core/security/sensitive-field';
+import type { EditorDraftStore } from '@/background/editor-draft-store';
 import type { RevisionService } from '@/background/revision-service';
 import type { SpellcheckService } from '@/background/spellcheck-service';
 import type { StorageService } from '@/background/storage-service';
 import { logSafe } from '@/shared/logger';
 import {
   parseContentRuntimeRequest,
-  parseOptionsRuntimeRequest,
+  parseExtensionPageRuntimeRequest,
   type AckResponse,
   type ContentRuntimeRequest,
+  type EditorDraftResponse,
+  type ExtensionPageRuntimeRequest,
+  type OpenEditorRequest,
   type PreviewRevisionResponse,
   type PublicConfigResponse,
   type ReviseTextResponse,
@@ -21,6 +26,7 @@ export type RouterResponse =
   | PreviewRevisionResponse
   | SpellcheckTextResponse
   | PublicConfigResponse
+  | EditorDraftResponse
   | AckResponse;
 
 export interface MessageSenderInfo {
@@ -36,7 +42,9 @@ export interface MessageRouterDeps {
   readonly storage: StorageService;
   readonly revisionService: RevisionService;
   readonly spellcheckService?: SpellcheckService;
+  readonly editorDraftStore?: EditorDraftStore;
   readonly openOptionsPage: () => Promise<void>;
+  readonly openEditorPage?: (handoffToken?: string) => Promise<void>;
 }
 
 function parseSenderUrl(rawUrl: string | undefined): URL | null {
@@ -92,27 +100,138 @@ export function isTrustedExtensionPageSender(
   return (sender.url ?? '').startsWith(expectedPrefix);
 }
 
-async function handleExtensionPageMessage(
-  rawMsg: unknown,
+function resolveExtensionPagePath(sender: MessageSenderInfo): string {
+  return parseSenderUrl(sender.url)?.pathname ?? '';
+}
+
+async function handleOpenEditor(
+  req: OpenEditorRequest,
   deps: MessageRouterDeps
 ): Promise<AckResponse> {
-  const parsed = parseOptionsRuntimeRequest(rawMsg);
+  let handoffToken: string | undefined;
+  const trimmed = req.initialText?.trim() ?? '';
+  if (trimmed.length > 0 && req.initialText !== undefined) {
+    if (!detectSensitiveContent(req.initialText).safe) {
+      logSafe('warn', { event: 'editor_handoff_sensitive_blocked', requestId: req.requestId });
+      return {
+        ok: false,
+        requestId: req.requestId,
+        error: createRevisionError('SENSITIVE_CONTENT_DETECTED', false),
+      };
+    }
+    if (deps.editorDraftStore) {
+      handoffToken = deps.editorDraftStore.put(req.initialText);
+    }
+  }
+
+  await deps.openEditorPage?.(handoffToken);
+  return { ok: true, requestId: req.requestId };
+}
+
+async function handleTestProviderConnection(
+  req: Extract<ExtensionPageRuntimeRequest, { readonly type: 'TEST_PROVIDER_CONNECTION' }>,
+  senderPath: string,
+  deps: MessageRouterDeps
+): Promise<AckResponse> {
+  if (senderPath !== '/options.html') {
+    return {
+      ok: false,
+      requestId: req.requestId,
+      error: createRevisionError('INVALID_PAYLOAD', false),
+    };
+  }
+  const result = await deps.revisionService.testProviderConnection(req.providerId);
+  if (!result.ok) {
+    return { ok: false, requestId: req.requestId, error: result.error };
+  }
+  return {
+    ok: true,
+    requestId: req.requestId,
+    ...(result.value.modelId ? { modelId: result.value.modelId } : {}),
+  };
+}
+
+function handleConsumeEditorDraft(
+  req: Extract<ExtensionPageRuntimeRequest, { readonly type: 'CONSUME_EDITOR_DRAFT' }>,
+  senderPath: string,
+  deps: MessageRouterDeps
+): EditorDraftResponse {
+  if (senderPath !== '/editor.html') {
+    return {
+      ok: false,
+      requestId: req.requestId,
+      error: createRevisionError('INVALID_PAYLOAD', false),
+    };
+  }
+  const text = deps.editorDraftStore?.consume(req.token) ?? null;
+  return { ok: true, requestId: req.requestId, text };
+}
+
+async function dispatchCommonExtensionRequest(
+  req: Exclude<
+    ExtensionPageRuntimeRequest,
+    { readonly type: 'TEST_PROVIDER_CONNECTION' | 'CONSUME_EDITOR_DRAFT' }
+  >,
+  senderTabId: number | undefined,
+  deps: MessageRouterDeps
+): Promise<RouterResponse> {
+  if (req.type === 'WARMUP') {
+    await deps.revisionService.warmup();
+    return { ok: true, requestId: req.requestId };
+  }
+  if (req.type === 'OPEN_OPTIONS') {
+    await deps.openOptionsPage();
+    return { ok: true, requestId: req.requestId };
+  }
+  if (req.type === 'OPEN_EDITOR') {
+    return handleOpenEditor(req, deps);
+  }
+  if (req.type === 'GET_PUBLIC_CONFIG') {
+    return handleGetPublicConfig(req.requestId, '', deps);
+  }
+  if (req.type === 'SPELLCHECK_TEXT') {
+    return handleSpellcheckText(req, '', deps);
+  }
+  if (req.type === 'PREVIEW_REVISION') {
+    return handlePreviewRevision(req, '', senderTabId, deps);
+  }
+  return handleReviseText(req, '', deps);
+}
+
+async function dispatchExtensionPageRequest(
+  req: ExtensionPageRuntimeRequest,
+  senderPath: string,
+  senderTabId: number | undefined,
+  deps: MessageRouterDeps
+): Promise<RouterResponse> {
+  if (req.type === 'TEST_PROVIDER_CONNECTION') {
+    return handleTestProviderConnection(req, senderPath, deps);
+  }
+  if (req.type === 'CONSUME_EDITOR_DRAFT') {
+    return handleConsumeEditorDraft(req, senderPath, deps);
+  }
+  return dispatchCommonExtensionRequest(req, senderTabId, deps);
+}
+
+async function handleExtensionPageMessage(
+  rawMsg: unknown,
+  sender: MessageSenderInfo,
+  deps: MessageRouterDeps
+): Promise<RouterResponse> {
+  const parsed = parseExtensionPageRuntimeRequest(rawMsg);
   if (!parsed.ok) {
     return { ok: false, requestId: 'unknown', error: parsed.error };
   }
 
   try {
-    const result = await deps.revisionService.testProviderConnection(parsed.value.providerId);
-    if (!result.ok) {
-      return { ok: false, requestId: parsed.value.requestId, error: result.error };
-    }
-    return {
-      ok: true,
-      requestId: parsed.value.requestId,
-      ...(result.value.modelId ? { modelId: result.value.modelId } : {}),
-    };
+    return await dispatchExtensionPageRequest(
+      parsed.value,
+      resolveExtensionPagePath(sender),
+      sender.tab?.id,
+      deps
+    );
   } catch {
-    logSafe('error', { event: 'options_message_unhandled_error' });
+    logSafe('error', { event: 'extension_page_message_unhandled_error' });
     return {
       ok: false,
       requestId: parsed.value.requestId,
@@ -228,6 +347,9 @@ async function handleContentMessage(
     await deps.openOptionsPage();
     return { ok: true, requestId: req.requestId };
   }
+  if (req.type === 'OPEN_EDITOR') {
+    return handleOpenEditor(req, deps);
+  }
   if (req.type === 'MARK_ONBOARDING_SEEN') {
     await deps.storage.markOnboardingTooltipSeen();
     return { ok: true, requestId: req.requestId };
@@ -251,7 +373,7 @@ export async function routeRuntimeMessage(
   deps: MessageRouterDeps
 ): Promise<RouterResponse | null> {
   if (isTrustedExtensionPageSender(sender, deps.runtimeId)) {
-    return handleExtensionPageMessage(rawMsg, deps);
+    return handleExtensionPageMessage(rawMsg, sender, deps);
   }
 
   if (!isTrustedContentSender(sender, deps.runtimeId, deps.allowLocalhostHttp)) {

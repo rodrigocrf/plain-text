@@ -150,6 +150,74 @@ function packSegments(segments: readonly TextSegment[], maxChunkChars: number): 
   return chunks;
 }
 
+function splitByWordsOrChars(text: string, maxChunkChars: number): TextSegment[] {
+  const segments: TextSegment[] = [];
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const remaining = text.length - cursor;
+    if (remaining <= maxChunkChars) {
+      segments.push({ content: text.slice(cursor), separatorAfter: '' });
+      break;
+    }
+
+    const windowEnd = cursor + maxChunkChars;
+    let splitAt = -1;
+    for (let i = windowEnd; i > cursor; i -= 1) {
+      if (text[i] === ' ' || text[i] === '\t') {
+        splitAt = i;
+        break;
+      }
+    }
+
+    if (splitAt > cursor) {
+      let sepEnd = splitAt + 1;
+      while (sepEnd < text.length && (text[sepEnd] === ' ' || text[sepEnd] === '\t')) {
+        sepEnd += 1;
+      }
+      segments.push({
+        content: text.slice(cursor, splitAt),
+        separatorAfter: text.slice(splitAt, sepEnd),
+      });
+      cursor = sepEnd;
+    } else {
+      segments.push({
+        content: text.slice(cursor, windowEnd),
+        separatorAfter: '',
+      });
+      cursor = windowEnd;
+    }
+  }
+
+  return segments;
+}
+
+function splitSegmentFallback(segment: TextSegment, maxChunkChars: number): TextChunk[] {
+  const fallbackPieces = splitByWordsOrChars(segment.content, maxChunkChars);
+  const packed = packSegments(fallbackPieces, maxChunkChars);
+  return appendOuterSeparator(packed, segment.separatorAfter);
+}
+
+function normalizeOversizedChunks(
+  chunks: readonly TextChunk[],
+  maxChunkChars: number
+): TextChunk[] {
+  const normalized: TextChunk[] = [];
+  for (const chunk of chunks) {
+    if (chunk.text.length <= maxChunkChars) {
+      normalized.push(chunk);
+      continue;
+    }
+    normalized.push(
+      ...splitSegmentFallback(
+        { content: chunk.text, separatorAfter: chunk.separatorAfter },
+        maxChunkChars
+      )
+    );
+  }
+  return normalized;
+}
+
 function splitOversizedSegment(segment: TextSegment, maxChunkChars: number): TextChunk[] {
   if (segment.content.length <= maxChunkChars) {
     return [{ text: segment.content, separatorAfter: segment.separatorAfter }];
@@ -158,16 +226,22 @@ function splitOversizedSegment(segment: TextSegment, maxChunkChars: number): Tex
   const lines = splitPreservingSeparators(segment.content, LINE_SEPARATOR_PATTERN);
   if (lines.length > 1) {
     const packed = packSegments(lines, maxChunkChars);
-    return appendOuterSeparator(packed, segment.separatorAfter);
+    return normalizeOversizedChunks(
+      appendOuterSeparator(packed, segment.separatorAfter),
+      maxChunkChars
+    );
   }
 
   const sentences = splitPreservingSentences(segment.content);
   if (sentences.length > 1) {
     const packed = packSegments(sentences, maxChunkChars);
-    return appendOuterSeparator(packed, segment.separatorAfter);
+    return normalizeOversizedChunks(
+      appendOuterSeparator(packed, segment.separatorAfter),
+      maxChunkChars
+    );
   }
 
-  return [{ text: segment.content, separatorAfter: segment.separatorAfter }];
+  return splitSegmentFallback(segment, maxChunkChars);
 }
 
 function appendOuterSeparator(chunks: readonly TextChunk[], outerSeparator: string): TextChunk[] {
@@ -236,6 +310,15 @@ export function splitTextIntoChunks(text: string, maxChunkChars = CHUNK_TARGET_C
 
   const units = splitIntoCacheableUnits(text, maxChunkChars);
   return packTextChunks(units, maxChunkChars);
+}
+
+export function splitTextIntoRevisionBatches(text: string, maxBatchChars: number): TextChunk[] {
+  if (text.length <= maxBatchChars) {
+    return [{ text, separatorAfter: '' }];
+  }
+
+  const units = splitIntoCacheableUnits(text, maxBatchChars);
+  return packTextChunks(units, maxBatchChars);
 }
 
 export function reassembleChunks(chunks: readonly TextChunk[]): string {

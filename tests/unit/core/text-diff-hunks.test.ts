@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { describeTextCorrection } from '@/core/text/correction-describer';
+import { resolveIssueDisplayDiff } from '@/core/text/issue-display';
 import {
   computeCorrectedSpansFromDiff,
   computeErrorSpansFromDiff,
@@ -350,5 +351,74 @@ describe('computeTextDiffHunks', () => {
     const hunks = computeTextDiffHunks(original, corrected);
     expect(applyHunks(original, hunks)).toBe(corrected);
     expect(hunks.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('contextualiza erros de espaços desnecessários incluindo a palavra anterior junto ao espaço vazio', () => {
+    // Espaço duplo entre palavras
+    const multiText = 'Como ganhar  mais';
+    const multiStart = multiText.indexOf('  ');
+    expect(resolveIssueDisplayDiff(multiText, multiStart, multiStart + 2, ' ')).toEqual({
+      original: 'ganhar␣␣',
+      suggestion: 'ganhar␣',
+      highlightSpaces: true,
+    });
+
+    // NBSP de contenteditable (espaço + \u00A0)
+    const nbspText = 'Como ganhar \u00A0mais';
+    const nbspStart = nbspText.indexOf(' \u00A0');
+    expect(resolveIssueDisplayDiff(nbspText, nbspStart, nbspStart + 2, ' ')).toEqual({
+      original: 'ganhar␣␣',
+      suggestion: 'ganhar␣',
+      highlightSpaces: true,
+    });
+
+    // Muitos espaços seguidos (5+)
+    const wideText = 'Como ganhar      mais';
+    const wideStart = wideText.indexOf('      ');
+    expect(resolveIssueDisplayDiff(wideText, wideStart, wideStart + 6, ' ')).toEqual({
+      original: 'ganhar [6 espaços]',
+      suggestion: 'ganhar␣',
+      highlightSpaces: true,
+    });
+
+    // Espaços sobrando no final da frase
+    const trailingText = 'Tudo certo.   ';
+    const trailingStart = trailingText.indexOf('   ');
+    expect(resolveIssueDisplayDiff(trailingText, trailingStart, trailingStart + 3, '')).toEqual({
+      original: 'certo.␣␣␣',
+      suggestion: 'certo.',
+      highlightSpaces: true,
+    });
+
+    // Espaço antes de pontuação
+    const beforePunct = 'Você gosta de café ?';
+    const punctStart = beforePunct.indexOf(' ?');
+    expect(resolveIssueDisplayDiff(beforePunct, punctStart, punctStart + 2, '?')).toEqual({
+      original: 'café␣?',
+      suggestion: 'café?',
+      highlightSpaces: true,
+    });
+
+    // Espaço no início da linha (sem palavra anterior) -> ancora na palavra seguinte
+    const leadingText = '  Olá mundo';
+    expect(resolveIssueDisplayDiff(leadingText, 0, 2, '')).toEqual({
+      original: '␣␣Olá',
+      suggestion: 'Olá',
+      highlightSpaces: true,
+    });
+
+    // Palavra com erro colada em espaço duplo (hunk combinado "ganha  " -> "ganhar ")
+    expect(resolveIssueDisplayDiff('Como ganha  mais', 5, 12, 'ganhar ')).toEqual({
+      original: 'ganha␣␣',
+      suggestion: 'ganhar␣',
+      highlightSpaces: true,
+    });
+
+    // Palavra normal permanece intacta sem destaque de espaço
+    expect(resolveIssueDisplayDiff('Tenho dinheru.', 6, 13, 'dinheiro')).toEqual({
+      original: 'dinheru',
+      suggestion: 'dinheiro',
+      highlightSpaces: false,
+    });
   });
 });

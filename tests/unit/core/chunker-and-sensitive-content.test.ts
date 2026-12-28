@@ -5,6 +5,7 @@ import {
   splitIntoLines,
   splitIntoSentences,
   splitTextIntoChunks,
+  splitTextIntoRevisionBatches,
 } from '@/core/text/chunker';
 import { countCorrections } from '@/core/text/diff-counter';
 
@@ -50,6 +51,23 @@ describe('chunker, diff-counter e sensitive-content', () => {
     const lines = splitIntoLines(multiline);
     expect(lines.map((l) => l.text)).toEqual(['Linha 1.', 'Linha 2.', 'Linha 3.']);
     expect(reassembleChunks(lines)).toBe(multiline);
+  });
+
+  it('divide textos de qualquer tamanho (incluindo blocos sem pontuação ou quebras) sem perder nenhum caractere', () => {
+    const giantNoPunctuation = Array.from({ length: 1_200 }, (_, i) => `palavra${String(i)}`).join(
+      ' '
+    );
+    const batches = splitTextIntoRevisionBatches(giantNoPunctuation, 2_000);
+    expect(batches.length).toBeGreaterThan(4);
+    for (const batch of batches) {
+      expect(batch.text.length).toBeLessThanOrEqual(2_000);
+    }
+    expect(reassembleChunks(batches)).toBe(giantNoPunctuation);
+
+    const unbrokenToken = 'a'.repeat(5_500);
+    const hardBatches = splitTextIntoRevisionBatches(unbrokenToken, 2_000);
+    expect(hardBatches.length).toBe(3);
+    expect(reassembleChunks(hardBatches)).toBe(unbrokenToken);
   });
 
   it('conta correções deterministicamente entre texto original e corrigido', () => {

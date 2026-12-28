@@ -1208,4 +1208,296 @@ test.describe('Plain Text MV3 E2E em Chromium real', () => {
     await expect(trigger).toHaveAttribute('data-state', 'success');
     await expect(textarea).toHaveValue('Nós vamos testar o atalho personalizado.');
   });
+
+  test('abre Editor Autônomo pelo popup e pelo card do campo web, revisa texto acima de 10.000 caracteres e exporta em PDF, DOCX, TXT, MD e HTML', async ({
+    context,
+    extensionId,
+    fixtureUrl,
+  }) => {
+    let editorGeminiCalls = 0;
+
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      const url = route.request().url();
+      if (url.endsWith('/v1beta/models')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      editorGeminiCalls += 1;
+      const userText = extractGeminiUserText(route.request().postData() ?? '');
+      // Extrai apenas o conteúdo dentro dos delimitadores USER_TEXT_*
+      const delimiterMatch = /<USER_TEXT_[a-f0-9]+>\n([\s\S]*?)\n<\/USER_TEXT_[a-f0-9]+>/.exec(
+        userText
+      );
+      const rawChunk = delimiterMatch?.[1] ?? userText;
+      const corrected = rawChunk.replace(/Nos vai/g, 'Nós vamos').replace(/amanha/g, 'amanhã');
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: buildGeminiSuccessResponse(corrected),
+      });
+    });
+
+    await configureExtensionViaOptionsPage(context, extensionId);
+
+    // 1. Abre popup.html da extensão e clica em "Abrir Editor de Texto" -> abre editor.html em nova guia
+    const popupPage = await context.newPage();
+    await popupPage.goto(`chrome-extension://${extensionId}/popup.html`);
+    await expect(popupPage.locator('#popup-status-card')).toHaveAttribute('data-status', 'ready');
+
+    const [editorPage] = await Promise.all([
+      context.waitForEvent('page'),
+      popupPage.locator('#open-editor-btn').click(),
+    ]);
+    await editorPage.waitForLoadState('domcontentloaded');
+    expect(editorPage.url()).toContain(`chrome-extension://${extensionId}/editor.html`);
+
+    // 2. Insere um texto > 12.000 caracteres (acima do teto inline de 10k) com formatação rica (<h1> e <strong>)
+    await editorPage.locator('#document-title-input').fill('Relatório Completo PT-BR');
+    const editorCanvas = editorPage.locator('#editor-canvas');
+    await editorCanvas.evaluate((el) => {
+      const h1 = document.createElement('h1');
+      h1.textContent = 'Relatório Geral de Revisão';
+      const nodes: HTMLElement[] = [h1];
+      for (let i = 1; i <= 110; i += 1) {
+        const p = document.createElement('p');
+        p.appendChild(
+          document.createTextNode(`Parágrafo ${String(i)}: Nos vai revisar este documento extenso `)
+        );
+        const strong = document.createElement('strong');
+        strong.textContent = 'amanha';
+        p.appendChild(strong);
+        p.appendChild(
+          document.createTextNode(' com foco em clareza, ortografia e pontuação do português.')
+        );
+        nodes.push(p);
+      }
+      el.replaceChildren(...nodes);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Verifica contagem > 12.000 caracteres e aviso de texto extenso no painel de revisão
+    await expect(editorPage.locator('#document-stats')).toContainText('111 parágrafos');
+    await expect(editorPage.locator('#review-notice')).toBeVisible();
+
+    // 3. Revisa o texto inteiro (> 12.000 chars) em múltiplos lotes preservando <strong> e oferece Desfazer
+    await editorPage.locator('#revise-btn').click();
+    await expect(editorPage.locator('#editor-banner')).toHaveAttribute('data-variant', 'success', {
+      timeout: 15_000,
+    });
+    expect(editorGeminiCalls).toBeGreaterThanOrEqual(2);
+    await expect(editorCanvas.locator('h1')).toHaveText('Relatório Geral de Revisão');
+    await expect(editorCanvas.locator('strong').first()).toHaveText('amanhã');
+    await expect(editorCanvas).toContainText('Parágrafo 110: Nós vamos revisar');
+
+    // Desfazer correção restaura texto original e Refazer volta ao texto corrigido
+    await editorPage.locator('#undo-revision-btn').click();
+    await expect(editorCanvas).toContainText('Parágrafo 110: Nos vai revisar');
+    await editorPage.locator('#cmd-redo').click();
+    await expect(editorCanvas).toContainText('Parágrafo 110: Nós vamos revisar');
+
+    // 4. Exporta e valida arquivos reais baixados no Chromium (.pdf, .docx, .txt, .md, .html)
+    const exportMenuBtn = editorPage.locator('#export-menu-btn');
+    for (const fmt of ['pdf', 'docx', 'txt', 'md', 'html'] as const) {
+      await exportMenuBtn.click();
+      const [download] = await Promise.all([
+        editorPage.waitForEvent('download'),
+        editorPage.locator(`[data-export-format="${fmt}"]`).click(),
+      ]);
+      expect(download.suggestedFilename()).toBe(`Relatório-Completo-PT-BR.${fmt}`);
+      const downloadPath = await download.path();
+      expect(downloadPath).not.toBeNull();
+      if (downloadPath) {
+        const bytes = fs.readFileSync(downloadPath);
+        if (fmt === 'pdf') {
+          const text = bytes.toString('latin1');
+          expect(text.startsWith('%PDF-1.4\n')).toBe(true);
+          expect(text.trimEnd().endsWith('%%EOF')).toBe(true);
+        } else if (fmt === 'docx') {
+          expect(bytes[0]).toBe(0x50);
+          expect(bytes[1]).toBe(0x4b);
+          expect(bytes[2]).toBe(0x03);
+          expect(bytes[3]).toBe(0x04);
+        } else if (fmt === 'md') {
+          expect(bytes.toString('utf8')).toContain('# Relatório Geral de Revisão');
+          expect(bytes.toString('utf8')).toContain('**amanhã**');
+        } else if (fmt === 'html') {
+          expect(bytes.toString('utf8')).toContain('<strong>amanhã</strong>');
+        } else {
+          expect(bytes.toString('utf8')).toContain('Parágrafo 110: Nós vamos revisar');
+        }
+      }
+    }
+
+    // 5. No campo de texto de um site (playground.html), 1 clique no ícone -> "Expandir no Editor" transfere o texto via RAM
+    const sitePage = await context.newPage();
+    await sitePage.goto(fixtureUrl);
+    const textarea = sitePage.locator('#plain-textarea');
+    await textarea.click();
+    const trigger = getShadowTrigger(sitePage);
+    await expect(trigger).toBeVisible();
+
+    await trigger.click();
+    const issueCard = sitePage.locator('plain-text-host >> [data-plain-text-issue-card="true"]');
+    await expect(issueCard).toBeVisible();
+    const expandBtn = issueCard.locator('[data-action="open-editor"]');
+    await expect(expandBtn).toHaveText('Expandir no Editor');
+
+    const [handoffEditorPage] = await Promise.all([
+      context.waitForEvent('page'),
+      expandBtn.click(),
+    ]);
+    await handoffEditorPage.waitForLoadState('domcontentloaded');
+    await expect(handoffEditorPage.locator('#editor-canvas')).toContainText('Nos vai amanha cedo');
+    // URL limpa (sem token residual após consumo)
+    expect(handoffEditorPage.url()).not.toContain('handoff=');
+  });
+
+  test('Editor Autônomo oferece sublinhado SVG + hover + atalho Tab + fontes/tamanhos reais + persistência local em IndexedDB', async ({
+    context,
+    extensionId,
+  }) => {
+    let geminiCalls = 0;
+
+    await context.route('https://generativelanguage.googleapis.com/**', async (route: Route) => {
+      const url = route.request().url();
+      if (url.endsWith('/v1beta/models')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: buildModelsListResponse(),
+        });
+        return;
+      }
+
+      geminiCalls += 1;
+      const corrected = [
+        'Esse é um teste!',
+        'Como ganhar mais dinheiro nesse país governado por Lula?',
+        'Por que o povo não se revolta?',
+      ].join('\n');
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: buildGeminiSuccessResponse(corrected, [
+          {
+            original: 'dinheru',
+            corrected: 'dinheiro',
+            rule: 'Grafia correta segundo a norma ortográfica do português.',
+          },
+        ]),
+      });
+    });
+
+    await configureExtensionViaOptionsPage(context, extensionId);
+
+    const editorPage = await context.newPage();
+    await editorPage.goto(`chrome-extension://${extensionId}/editor.html`);
+
+    // 1. Altera título, Tipo de fonte (Georgia) e Tamanho da fonte (18 pt -> A+ -> 20 pt)
+    await editorPage.locator('#document-title-input').fill('Nota Persistida PT-BR');
+    await editorPage.locator('#font-family-select').selectOption('georgia');
+    await editorPage.locator('#font-size-select').selectOption('18');
+    await editorPage.locator('#font-size-inc-btn').click();
+    await expect(editorPage.locator('#paper-sheet')).toHaveAttribute('data-font', 'georgia');
+    await expect(editorPage.locator('#paper-sheet')).toHaveAttribute('data-size-pt', '20');
+
+    // 2. Insere texto multiparágrafo com linhas vazias <p><br></p> reproduzindo cenário real
+    const canvas = editorPage.locator('#editor-canvas');
+    await canvas.evaluate((el) => {
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Esse é um teste!';
+      const spacer1 = document.createElement('p');
+      spacer1.appendChild(document.createElement('br'));
+      const p2 = document.createElement('p');
+      p2.textContent = 'Como ganha mais  dinheru nesse pais governado por lule?';
+      const spacer2 = document.createElement('p');
+      spacer2.appendChild(document.createElement('br'));
+      const p3 = document.createElement('p');
+      p3.textContent = 'Por que o  povo nao se revolta?';
+      el.replaceChildren(h2, spacer1, p2, spacer2, p3);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // 3. Aguarda pré-análise por IA + sublinhados retos SVG na camada do Editor
+    const underlineLayer = editorPage.locator('[data-editor-underlines="true"]');
+    await expect.poll(() => geminiCalls, { timeout: 6_000 }).toBeGreaterThanOrEqual(1);
+    const firstUnderline = underlineLayer.locator('svg.ed-underline-svg').first();
+    await expect(firstUnderline).toBeVisible({ timeout: 6_000 });
+
+    // Barra vertical à direita mostra a palavra anterior junto aos espaços desnecessários
+    // (tanto em espaço duplo isolado "o␣␣" quanto antes de palavra incorreta "mais␣␣dinheru")
+    await expect(editorPage.locator('#review-issue-list')).toContainText('o␣␣');
+    await expect(editorPage.locator('#review-issue-list')).toContainText('o␣');
+    await expect(editorPage.locator('#review-issue-list')).toContainText('mais␣␣dinheru');
+    await expect(editorPage.locator('#review-issue-list')).toContainText('mais␣dinheiro');
+
+    // Hover sobre um sublinhado SVG abre o card flutuante com explicação e botão Aplicar
+    const uBox = await firstUnderline.boundingBox();
+    expect(uBox).not.toBeNull();
+    if (uBox) {
+      await editorPage.mouse.move(uBox.x + uBox.width / 2, uBox.y - 4);
+    }
+    const hoverCard = editorPage.locator('[data-editor-hover-card="true"]');
+    await expect(hoverCard).toBeVisible();
+    await expect(hoverCard.locator('[data-action="hover-apply-issue"]')).toBeVisible();
+
+    // 4. Pressiona Tab (atalho configurado) dentro do editor -> aplica instantaneamente do cache (0 novas chamadas HTTP)
+    const callsBeforeTab = geminiCalls;
+    await canvas.click();
+    await editorPage.keyboard.press('Tab');
+
+    await expect(canvas).toContainText('Como ganhar mais dinheiro nesse país governado por Lula?');
+    await expect(canvas).toContainText('Por que o povo não se revolta?');
+    expect(geminiCalls).toBe(callsBeforeTab);
+
+    // Marca-texto temporário de correção renderizado, painel confirmado como "Sem erros"
+    // e notificação no topo aparece temporariamente e desaparece sozinha (~7 s)
+    const banner = editorPage.locator('#editor-banner');
+    await expect(banner).toBeVisible();
+    await expect(banner).toHaveAttribute('data-variant', 'success');
+    await expect(
+      editorPage.locator('[data-editor-highlights="true"] .ed-correction-mark').first()
+    ).toBeVisible();
+    await expect(editorPage.locator('#review-count-pill')).toHaveAttribute('data-state', 'clean', {
+      timeout: 5_000,
+    });
+    await expect(banner).toBeHidden({ timeout: 10_000 });
+
+    // 5. Verifica salvamento automático local em IndexedDB e painel "Meus textos"
+    await expect(editorPage.locator('#saved-docs-count')).toHaveText('1', { timeout: 5_000 });
+    await expect(editorPage.locator('#save-status-label')).toContainText('Salvo localmente');
+
+    await editorPage.locator('#toggle-docs-panel-btn').click();
+    await expect(editorPage.locator('#documents-panel')).toBeVisible();
+    await expect(editorPage.locator('#saved-docs-list')).toContainText('Nota Persistida PT-BR');
+
+    // Fecha a guia completamente e reabre editor.html -> documento + fonte + tamanho restaurados do IndexedDB!
+    await editorPage.close();
+    const reopened = await context.newPage();
+    await reopened.goto(`chrome-extension://${extensionId}/editor.html`);
+
+    await expect(reopened.locator('#document-title-input')).toHaveValue('Nota Persistida PT-BR', {
+      timeout: 5_000,
+    });
+    await expect(reopened.locator('#paper-sheet')).toHaveAttribute('data-font', 'georgia');
+    await expect(reopened.locator('#paper-sheet')).toHaveAttribute('data-size-pt', '20');
+    await expect(reopened.locator('#editor-canvas')).toContainText(
+      'Como ganhar mais dinheiro nesse país governado por Lula?'
+    );
+    await expect(reopened.locator('#saved-docs-count')).toHaveText('1');
+
+    // Abre "Meus textos" e remove o documento salvo + alterna auto-save
+    await reopened.locator('#toggle-docs-panel-btn').click();
+    await reopened.locator('[data-action="delete-saved-doc"]').first().click();
+    await expect(reopened.locator('#saved-docs-count')).toHaveText('0');
+    await reopened.locator('#autosave-toggle').uncheck();
+    await expect(reopened.locator('#save-status-label')).toHaveText('Apenas em memória');
+  });
 });

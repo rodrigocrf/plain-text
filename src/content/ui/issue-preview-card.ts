@@ -40,11 +40,13 @@ export interface IssueSummaryPayload {
   readonly notice?: string;
   readonly noticeVariant?: IssueNoticeVariant;
   readonly footerHint?: string;
+  readonly openEditorLabel?: string;
   readonly theme: UnderlineTheme;
 }
 
 export interface IssuePreviewCardCallbacks {
   readonly onClose?: () => void;
+  readonly onOpenEditor?: () => void;
   readonly onPointerEnter?: () => void;
   readonly onPointerLeave?: () => void;
 }
@@ -201,6 +203,32 @@ function createFooterNode(text: string, doc: Document): HTMLParagraphElement {
   return footer;
 }
 
+function createEditorActionRow(
+  label: string,
+  onOpenEditor: () => void,
+  doc: Document
+): HTMLDivElement {
+  const row = doc.createElement('div');
+  row.className = 'pt-issue-actions';
+
+  const btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.className = 'pt-issue-editor-btn';
+  btn.setAttribute('data-action', 'open-editor');
+  btn.textContent = label;
+  btn.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+  });
+  btn.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onOpenEditor();
+  });
+
+  row.appendChild(btn);
+  return row;
+}
+
 export class IssuePreviewCard {
   public readonly element: HTMLDivElement;
   private readonly doc: Document;
@@ -254,6 +282,40 @@ export class IssuePreviewCard {
     this.updateHoverPosition(anchor, viewportWidth, viewportHeight);
   }
 
+  private buildSummaryChildren(payload: IssueSummaryPayload): HTMLElement[] {
+    const children: HTMLElement[] = [
+      createSummaryHeader(
+        resolveSummaryTitle(payload.items.length, payload.isAnalyzing, payload.isClean),
+        this.callbacks.onClose,
+        this.doc
+      ),
+    ];
+    if (payload.notice) {
+      children.push(createNoticeNode(payload.notice, payload.noticeVariant ?? 'info', this.doc));
+    }
+    if (payload.items.length > 0) {
+      children.push(createSummaryList(payload.items, payload.theme, this.doc));
+    } else {
+      const empty = this.doc.createElement('p');
+      empty.className = 'pt-issue-empty';
+      empty.textContent = payload.emptyMessage;
+      children.push(empty);
+    }
+    if (payload.footerHint) {
+      children.push(createFooterNode(payload.footerHint, this.doc));
+    }
+    if (this.callbacks.onOpenEditor) {
+      children.push(
+        createEditorActionRow(
+          payload.openEditorLabel ?? 'Abrir no Editor',
+          this.callbacks.onOpenEditor,
+          this.doc
+        )
+      );
+    }
+    return children;
+  }
+
   public showSummary(
     payload: IssueSummaryPayload,
     anchor: AnchorCoords,
@@ -269,32 +331,7 @@ export class IssuePreviewCard {
         ? payload.theme.cleanBorder
         : payload.theme.underlineColor;
 
-    const children: HTMLElement[] = [
-      createSummaryHeader(
-        resolveSummaryTitle(payload.items.length, payload.isAnalyzing, payload.isClean),
-        this.callbacks.onClose,
-        this.doc
-      ),
-    ];
-
-    if (payload.notice) {
-      children.push(createNoticeNode(payload.notice, payload.noticeVariant ?? 'info', this.doc));
-    }
-
-    if (payload.items.length > 0) {
-      children.push(createSummaryList(payload.items, payload.theme, this.doc));
-    } else {
-      const empty = this.doc.createElement('p');
-      empty.className = 'pt-issue-empty';
-      empty.textContent = payload.emptyMessage;
-      children.push(empty);
-    }
-
-    if (payload.footerHint) {
-      children.push(createFooterNode(payload.footerHint, this.doc));
-    }
-
-    this.element.replaceChildren(...children);
+    this.element.replaceChildren(...this.buildSummaryChildren(payload));
     this.element.hidden = false;
     this.updateSummaryPosition(anchor, viewportWidth, viewportHeight);
   }

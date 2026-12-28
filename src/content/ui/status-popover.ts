@@ -13,6 +13,7 @@ const TRIGGER_GAP_PX = 6;
 export interface StatusPopoverCallbacks {
   readonly onUndo?: () => void;
   readonly onOpenOptions?: () => void;
+  readonly onOpenEditor?: () => void;
 }
 
 export class StatusPopover {
@@ -20,6 +21,7 @@ export class StatusPopover {
   private readonly textEl: HTMLParagraphElement;
   private readonly undoButton: HTMLButtonElement;
   private readonly optionsButton: HTMLButtonElement;
+  private readonly editorButton: HTMLButtonElement;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private lastAnchor: AnchorCoords | null = null;
   private lastViewportWidth = 1024;
@@ -48,9 +50,15 @@ export class StatusPopover {
     });
     this.optionsButton.setAttribute('data-action', 'options');
 
+    this.editorButton = this.createActionButton(doc, 'Abrir no Editor', () => {
+      callbacks.onOpenEditor?.();
+    });
+    this.editorButton.setAttribute('data-action', 'open-editor');
+
     this.element.appendChild(this.textEl);
     this.element.appendChild(this.undoButton);
     this.element.appendChild(this.optionsButton);
+    this.element.appendChild(this.editorButton);
     parent.appendChild(this.element);
   }
 
@@ -69,7 +77,7 @@ export class StatusPopover {
 
   public showLoading(anchor: AnchorCoords, viewportWidth: number): void {
     this.clearTimer();
-    this.setContent('loading', 'Revisando texto...', false, false);
+    this.setContent('loading', 'Revisando texto...', false, false, false);
     this.reveal(anchor, viewportWidth);
   }
 
@@ -80,7 +88,7 @@ export class StatusPopover {
     viewportWidth: number
   ): void {
     this.clearTimer();
-    this.setContent('success', formatCorrectionCountLabel(correctionCount), canUndo, false);
+    this.setContent('success', formatCorrectionCountLabel(correctionCount), canUndo, false, false);
     this.reveal(anchor, viewportWidth);
     this.scheduleAutoHide(UNDO_TOAST_DURATION_MS);
   }
@@ -88,7 +96,13 @@ export class StatusPopover {
   public showError(error: RevisionError, anchor: AnchorCoords, viewportWidth: number): void {
     this.clearTimer();
     const formatted = formatRevisionErrorMessage(error);
-    this.setContent('error', formatted.text, false, formatted.showOptionsAction);
+    this.setContent(
+      'error',
+      formatted.text,
+      false,
+      formatted.showOptionsAction,
+      formatted.showEditorAction === true
+    );
     this.reveal(anchor, viewportWidth);
     this.scheduleAutoHide(UNDO_TOAST_DURATION_MS);
   }
@@ -123,12 +137,14 @@ export class StatusPopover {
     variant: 'loading' | 'success' | 'error',
     text: string,
     showUndo: boolean,
-    showOptions: boolean
+    showOptions: boolean,
+    showEditor: boolean
   ): void {
     this.element.setAttribute('data-variant', variant);
     this.textEl.textContent = text;
     this.undoButton.hidden = !showUndo;
     this.optionsButton.hidden = !showOptions;
+    this.editorButton.hidden = !showEditor;
   }
 
   private reveal(anchor: AnchorCoords, viewportWidth: number): void {

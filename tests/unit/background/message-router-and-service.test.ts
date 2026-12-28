@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { EditorDraftStore } from '@/background/editor-draft-store';
 import {
   routeRuntimeMessage,
   type MessageRouterDeps,
@@ -1356,6 +1357,165 @@ describe('messages, message-router e revision-service', () => {
       source: 'skipped',
       skipReason: 'rate_limited',
       retryAfterMs: 60_000,
+    });
+  });
+
+  it('gerencia OPEN_EDITOR com handoff efêmero em RAM, bloqueia conteúdo sensível e restringe CONSUME_EDITOR_DRAFT ao editor.html', async () => {
+    const draftStore = new EditorDraftStore(30_000);
+    const openedTokens: Array<string | undefined> = [];
+    const fetchMock = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { parts: [{ text: '{"correctedText":"Nós vamos amanhã."}' }] } },
+            ],
+          }),
+          { status: 200 }
+        )
+      )
+    );
+    const consentedSettings: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      consents: {
+        gemini: {
+          accepted: true,
+          consentVersion: LGPD_CONSENT_VERSION,
+          acceptedAt: '2026-12-28T12:00:00.000Z',
+        },
+      },
+    };
+    const { deps } = createDeps(consentedSettings, 'demo-key', fetchMock);
+    const routerDeps: MessageRouterDeps = {
+      ...deps,
+      editorDraftStore: draftStore,
+      openEditorPage: (token) => {
+        openedTokens.push(token);
+        return Promise.resolve();
+      },
+    };
+
+    // 1. Conteúdo sensível é bloqueado no OPEN_EDITOR (fail-closed)
+    const fakeKey = ['AIza', 'B'.repeat(32)].join('');
+    const blocked = await routeRuntimeMessage(
+      {
+        type: 'OPEN_EDITOR',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'ed-sens',
+        initialText: `Minha chave ${fakeKey}`,
+      },
+      trustedContentSender(),
+      routerDeps
+    );
+    expect(blocked).toEqual({
+      ok: false,
+      requestId: 'ed-sens',
+      error: { code: 'SENSITIVE_CONTENT_DETECTED', retryable: false },
+    });
+    expect(openedTokens).toHaveLength(0);
+
+    // 2. Texto comum gera token efêmero de uso único
+    const opened = await routeRuntimeMessage(
+      {
+        type: 'OPEN_EDITOR',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'ed-ok',
+        initialText: 'Nos vai amanha',
+      },
+      trustedContentSender(),
+      routerDeps
+    );
+    expect(opened).toEqual({ ok: true, requestId: 'ed-ok' });
+    const token = openedTokens[0];
+    expect(typeof token).toBe('string');
+
+    // 3. options.html NÃO pode consumir rascunho destinado ao editor.html
+    const wrongPageConsume = await routeRuntimeMessage(
+      {
+        type: 'CONSUME_EDITOR_DRAFT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'ed-wrong-page',
+        token: token ?? '',
+      },
+      { id: RUNTIME_ID, url: `chrome-extension://${RUNTIME_ID}/options.html` },
+      routerDeps
+    );
+    expect(wrongPageConsume).toEqual({
+      ok: false,
+      requestId: 'ed-wrong-page',
+      error: { code: 'INVALID_PAYLOAD', retryable: false },
+    });
+
+    // 4. editor.html consome uma única vez e depois o token expira imediatamente
+    const editorSender: MessageSenderInfo = {
+      id: RUNTIME_ID,
+      url: `chrome-extension://${RUNTIME_ID}/editor.html`,
+      tab: { id: 99 },
+    };
+    const consumed = await routeRuntimeMessage(
+      {
+        type: 'CONSUME_EDITOR_DRAFT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'ed-consume-1',
+        token: token ?? '',
+      },
+      editorSender,
+      routerDeps
+    );
+    expect(consumed).toEqual({
+      ok: true,
+      requestId: 'ed-consume-1',
+      text: 'Nos vai amanha',
+    });
+
+    const consumedAgain = await routeRuntimeMessage(
+      {
+        type: 'CONSUME_EDITOR_DRAFT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'ed-consume-2',
+        token: token ?? '',
+      },
+      editorSender,
+      routerDeps
+    );
+    expect(consumedAgain).toEqual({
+      ok: true,
+      requestId: 'ed-consume-2',
+      text: null,
+    });
+
+    // 5. editor.html executa REVISE_TEXT normalmente pelo Service Worker e NÃO pode chamar TEST_PROVIDER_CONNECTION
+    const editorRevise = await routeRuntimeMessage(
+      {
+        type: 'REVISE_TEXT',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'ed-rev',
+        text: 'Nos vai amanha',
+        language: 'pt-BR',
+      },
+      editorSender,
+      routerDeps
+    );
+    expect(editorRevise).toMatchObject({
+      ok: true,
+      requestId: 'ed-rev',
+      correctedText: 'Nós vamos amanhã.',
+    });
+
+    const editorTestConn = await routeRuntimeMessage(
+      {
+        type: 'TEST_PROVIDER_CONNECTION',
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: 'ed-forbid-test',
+        providerId: 'gemini',
+      },
+      editorSender,
+      routerDeps
+    );
+    expect(editorTestConn).toEqual({
+      ok: false,
+      requestId: 'ed-forbid-test',
+      error: { code: 'INVALID_PAYLOAD', retryable: false },
     });
   });
 });

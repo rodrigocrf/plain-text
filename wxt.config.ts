@@ -54,7 +54,7 @@ export default defineConfig({
       128: 'icons/icon-128.png',
     },
     action: {
-      default_title: 'Plain Text — Configurações',
+      default_title: 'Plain Text — Editor e Configurações',
       default_icon: {
         16: 'icons/icon-16.png',
         32: 'icons/icon-32.png',

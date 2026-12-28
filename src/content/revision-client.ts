@@ -142,6 +142,20 @@ export async function requestOpenOptions(): Promise<boolean> {
   }
 }
 
+export async function requestOpenEditor(initialText?: string): Promise<boolean> {
+  try {
+    const raw = await sendRuntimeRequest({
+      type: 'OPEN_EDITOR',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: createRequestId(),
+      ...(initialText !== undefined && initialText.trim().length > 0 ? { initialText } : {}),
+    });
+    return isPlainRecord(raw) && raw['ok'] === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function requestMarkOnboardingSeen(): Promise<boolean> {
   try {
     const raw = await sendRuntimeRequest({

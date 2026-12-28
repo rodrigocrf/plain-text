@@ -1,5 +1,6 @@
 import { createRevisionError, type Result, type RevisionError } from '@/core/errors/app-error';
 import { detectSensitiveContent } from '@/core/security/sensitive-content';
+import { resolveIssueDisplayDiff } from '@/core/text/issue-display';
 import {
   computeCorrectedSpansFromDiff,
   computeErrorSpansFromDiff,
@@ -14,6 +15,7 @@ import {
   DEFAULT_CORRECTION_SHORTCUT,
   DOUBLE_CLICK_DEBOUNCE_MS,
   HOVER_CARD_HIDE_DELAY_MS,
+  MAX_EDITOR_HANDOFF_CHARS,
   MAX_TEXT_LENGTH_CHARS,
   MOUSE_SUPPRESSION_WINDOW_MS,
   PREVIEW_MAX_AUTO_RETRY_DELAY_MS,
@@ -55,6 +57,7 @@ import {
 import {
   requestAiPreview,
   requestMarkOnboardingSeen,
+  requestOpenEditor,
   requestOpenOptions,
   requestPublicConfig,
   requestSpellcheck,
@@ -177,6 +180,7 @@ export interface ContentScriptOptions {
   readonly onRevisionRequested?: RevisionTriggerHandler;
   readonly onUndoRequested?: (field: EditableFieldElement) => void;
   readonly onOpenOptionsRequested?: () => void;
+  readonly onOpenEditorRequested?: (initialText?: string) => void;
 }
 
 function getChromeLocalStorage(): chrome.storage.LocalStorageArea | null {
@@ -418,10 +422,11 @@ function areSpansEqual(
 }
 
 function buildIssuePreviewItem(text: string, span: SpellcheckWordSpan): IssuePreviewItem {
+  const display = resolveIssueDisplayDiff(text, span.start, span.end, span.suggestion);
   return {
-    originalText: text.slice(span.start, span.end),
+    originalText: display.original,
     description: span.description ?? DEFAULT_ISSUE_DESCRIPTION,
-    ...(span.suggestion !== undefined ? { suggestion: span.suggestion } : {}),
+    ...(display.suggestion !== undefined ? { suggestion: display.suggestion } : {}),
   };
 }
 
@@ -536,6 +541,7 @@ class FieldUiController {
   private readonly aiPreviewFocusDelayMs: number;
   private readonly onRevisionRequested: RevisionTriggerHandler;
   private readonly onUndoRequested: (field: EditableFieldElement) => void;
+  private readonly onOpenEditorRequested: (initialText?: string) => void;
   private readonly shadowHost: ShadowHost;
   private readonly underlineOverlay: UnderlineOverlay;
   private readonly triggerButton: TriggerButton;
@@ -615,6 +621,11 @@ class FieldUiController {
 
     this.onRevisionRequested = this.resolveRevisionHandler(options);
     this.onUndoRequested = this.resolveUndoHandler(options);
+    this.onOpenEditorRequested =
+      options.onOpenEditorRequested ??
+      ((initialText?: string) => {
+        void requestOpenEditor(initialText);
+      });
 
     const ui = this.mountShadowUi(options);
     this.shadowHost = ui.shadowHost;
@@ -686,12 +697,31 @@ class FieldUiController {
     };
   }
 
+  private handleOpenActiveFieldInEditor(): void {
+    const field = this.activeField;
+    this.hideIssueCard();
+    this.popover.hide();
+    if (!field?.isConnected) {
+      this.onOpenEditorRequested(undefined);
+      return;
+    }
+    const rawText = captureFieldSnapshot(field).fullText;
+    const isSafeTransfer =
+      rawText.trim().length > 0 &&
+      rawText.length <= MAX_EDITOR_HANDOFF_CHARS &&
+      detectSensitiveContent(rawText).safe;
+    this.onOpenEditorRequested(isSafeTransfer ? rawText : undefined);
+  }
+
   private createIssueCard(container: HTMLElement): IssuePreviewCard {
     return new IssuePreviewCard(
       container,
       {
         onClose: () => {
           this.hideIssueCard();
+        },
+        onOpenEditor: () => {
+          this.handleOpenActiveFieldInEditor();
         },
         onPointerEnter: () => {
           this.isPointerOverIssueCard = true;
@@ -773,6 +803,9 @@ class FieldUiController {
           }
         },
         onOpenOptions: onOpenOptionsRequested,
+        onOpenEditor: () => {
+          this.handleOpenActiveFieldInEditor();
+        },
       },
       this.doc
     );
@@ -2401,6 +2434,8 @@ class FieldUiController {
         isAnalyzing,
         isClean: this.triggerButton.isVerifiedClean(),
         emptyMessage: this.resolveSummaryEmptyMessage(sourceText),
+        openEditorLabel:
+          sourceText.trim().length > 0 ? 'Expandir no Editor' : 'Abrir Editor de Texto',
         ...(notice ? { notice: notice.text, noticeVariant: notice.variant } : {}),
         ...(footerHint !== undefined ? { footerHint } : {}),
         theme: this.underlineOverlay.getTheme(),

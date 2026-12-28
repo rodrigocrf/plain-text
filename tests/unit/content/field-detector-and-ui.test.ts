@@ -2158,4 +2158,61 @@ describe('field-detector e UI em Shadow DOM', () => {
       cleanupMouse();
     }
   });
+
+  it('oferece ação contextual "Expandir no Editor" no card de 1 clique e "Abrir no Editor" no erro TEXT_TOO_LONG', async () => {
+    const textarea = document.createElement('textarea');
+    textarea.value = 'Texto inicial escrito em um campo pequeno do site.';
+    mockVisibleRect(textarea);
+    document.body.appendChild(textarea);
+
+    const { storage } = createMemoryOnboardingStorage(true);
+    const openEditorSpy = vi.fn();
+    const cleanup = initializeContentScript({
+      shadowMode: 'open',
+      onboardingStorage: storage,
+      initialRealtimeSpellcheckEnabled: false,
+      onOpenEditorRequested: openEditorSpy,
+      onRevisionRequested: () =>
+        Promise.resolve({
+          ok: false as const,
+          error: createRevisionError('TEXT_TOO_LONG', false),
+        }),
+    });
+
+    try {
+      const shadow = getOpenShadowRoot();
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      const trigger = requireHtmlElement(shadow, '[data-plain-text-trigger="true"]');
+      const issueCard = requireHtmlElement(shadow, '[data-plain-text-issue-card="true"]');
+      const popover = requireHtmlElement(shadow, '[role="status"]');
+
+      // 1 clique no ícone abre card de resumo com botão contextual "Expandir no Editor"
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+      expect(issueCard.hidden).toBe(false);
+      const cardEditorBtn = requireHtmlElement(issueCard, '[data-action="open-editor"]');
+      expect(cardEditorBtn.textContent).toBe('Expandir no Editor');
+      cardEditorBtn.click();
+      expect(openEditorSpy).toHaveBeenNthCalledWith(
+        1,
+        'Texto inicial escrito em um campo pequeno do site.'
+      );
+      expect(issueCard.hidden).toBe(true);
+
+      // Erro TEXT_TOO_LONG exibe ação direta "Abrir no Editor" no popover de erro
+      trigger.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      await vi.waitFor(() => {
+        expect(trigger.getAttribute('data-state')).toBe('error');
+      });
+      const popoverEditorBtn = requireHtmlElement(popover, '[data-action="open-editor"]');
+      expect(popoverEditorBtn.hidden).toBe(false);
+      popoverEditorBtn.click();
+      expect(openEditorSpy).toHaveBeenNthCalledWith(
+        2,
+        'Texto inicial escrito em um campo pequeno do site.'
+      );
+    } finally {
+      cleanup();
+    }
+  });
 });

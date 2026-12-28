@@ -12,7 +12,8 @@ Extensão **open source** (Chromium Manifest V3 — pacote único para **Google 
 - **Marca-texto temporário nas correções:** logo após aplicar a revisão, os trechos modificados recebem uma marcação suave temporária (~4,5s com fade-out) em tonalidade distinta do sublinhado.
 - **Acessibilidade para daltonismo (5 perfis):** nas Configurações, escolha entre **Padrão**, **Protanopia**, **Deuteranopia (Okabe-Ito)**, **Tritanopia** e **Acromatopsia / Alto contraste (tracejado + contorno sólido)**, com pré-visualização ao vivo e atualização instantânea em todas as abas abertas.
 - **Desfazer confiável e proteção de concorrência:** preserva `Ctrl+Z` nativo do navegador, oferece botão temporário **"Desfazer"** (em memória volátil `WeakMap`, jamais em `chrome.storage`) e recusa sobrescrever o campo se você continuar digitando durante a requisição.
-- **Textos longos:** divide textos extensos (até 10.000 caracteres) em blocos por parágrafo (até 2.000 caracteres, com processamento paralelo limitado a 3 blocos) preservando separadores e pontuação.
+- **Editor de Texto Autônomo (qualquer tamanho + persistência local + exportação):** clique no ícone do **Plain Text** na barra do navegador (ou em **Expandir no Editor** no card de 1 clique de qualquer campo de texto em sites) para abrir um editor completo em nova guia — com a **mesma experiência visual de correção dos sites** (sublinhado reto SVG em tempo real, card no hover com botão _Aplicar_, marca-texto temporário pós-correção, atalho configurável como `Tab`/mouse e aplicação instantânea do cache), **9 fontes reais** (`Arial`, `Calibri`, `Verdana`, `Georgia`, `Times New Roman`, `Garamond`, `Courier New`, `Consolas`, `Sistema`), **tamanhos de 10 pt a 36 pt** (`A-`/`A+`, na seleção ou no documento todo), títulos (`H1`–`H3`), negrito, itálico, sublinhado, tachado, alinhamento, listas, citações, colagem sanitizada contra XSS, biblioteca **"Meus textos"** salva 100% localmente em `IndexedDB` (com opção de desativar auto-save e apagar tudo), importação de `.txt`/`.md`, revisão em blocos para **textos de qualquer tamanho** com progresso e cancelamento, e exportação local em **PDF (`.pdf`)**, **Word (`.docx`)**, **Texto simples (`.txt`)**, **Markdown (`.md`)** e **HTML (`.html`)**, sem novas permissões no manifesto.
+- **Textos longos:** em campos de sites, divide textos (até 10.000 caracteres) em blocos por parágrafo preservando separadores e oferece botão direto **Abrir no Editor** caso exceda esse limite; no **Editor Autônomo**, textos de qualquer tamanho são divididos automaticamente em lotes seguros para revisão integral.
 
 ---
 
@@ -79,6 +80,8 @@ src/
 ├── background/    # Service Worker MV3: único ponto de rede, validação de sender/schema, rate limiter, cache volátil em RAM, dicionário offline
 ├── content/       # Content Script (ISOLATED world): detecção fail-closed, UI em Shadow DOM closed, overlays, aplicação segura + UndoManager
 ├── options/       # Página de opções: chave BYOK, consentimento LGPD, daltonismo e blocklist de domínios
+├── popup/         # Popup da barra do navegador: status rápido, acesso ao Editor Autônomo e Configurações
+├── editor/        # Editor de texto autônomo em nova guia (formatação rica, revisão sem limite de tamanho e exportação)
 ├── shared/        # Constantes, schemas de storage/mensagens e logger sanitizado
 └── entrypoints/   # Entrypoints finos WXT
 ```
@@ -99,6 +102,7 @@ src/
 - [ADR-0002: Estratégia de Provedores de IA e Privacidade](docs/adr/0002-estrategia-de-provedores-ia-e-privacidade.md)
 - [ADR-0003: Estratégia de Substituição de Texto, Undo e UI](docs/adr/0003-estrategia-de-substituicao-de-texto-e-undo.md)
 - [ADR-0004: Permissões, Segurança e Campos Sensíveis](docs/adr/0004-permissoes-seguranca-e-campos-sensiveis.md)
+- [ADR-0005: Editor de Texto Autônomo, Exportação Local e Pontos de Entrada UI/UX](docs/adr/0005-editor-autonomo-e-exportacao-local.md)
 - [Relatório de Revisão de Segurança (`security-code-review`)](docs/security-review-report.md)
 
 ---

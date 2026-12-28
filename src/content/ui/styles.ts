@@ -601,4 +601,40 @@ export const SHADOW_STYLES = `
   color: #64748b;
   font-size: 11px;
 }
+
+.pt-issue-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 5px;
+  border-top: 1px solid #f1f5f9;
+}
+
+.pt-issue-editor-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(15, 118, 110, 0.35);
+  background: #f0fdfa;
+  color: #0f766e;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.pt-issue-editor-btn:hover {
+  background: #ccfbf1;
+  border-color: #0f766e;
+}
+
+.pt-issue-editor-btn:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
 `;

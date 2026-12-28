@@ -17,6 +17,8 @@ const REQUIRED_FILES = [
   'manifest.json',
   'background.js',
   'options.html',
+  'popup.html',
+  'editor.html',
   'content-scripts/content.js',
   'dictionaries/pt-BR.aff.gz',
   'dictionaries/pt-BR.dic.gz',

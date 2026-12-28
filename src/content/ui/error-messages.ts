@@ -3,6 +3,7 @@ import type { RevisionError, RevisionErrorCode } from '@/core/errors/app-error';
 export interface UiErrorMessage {
   readonly text: string;
   readonly showOptionsAction: boolean;
+  readonly showEditorAction?: boolean;
 }
 
 const STATIC_ERROR_MESSAGES: Readonly<Record<RevisionErrorCode, UiErrorMessage>> = {
@@ -35,8 +36,9 @@ const STATIC_ERROR_MESSAGES: Readonly<Record<RevisionErrorCode, UiErrorMessage>>
     showOptionsAction: false,
   },
   TEXT_TOO_LONG: {
-    text: 'Texto acima de 10.000 caracteres. Selecione um trecho menor para revisar.',
+    text: 'Texto acima de 10.000 caracteres. Selecione um trecho menor ou abra no Editor.',
     showOptionsAction: false,
+    showEditorAction: true,
   },
   RATE_LIMITED: {
     text: 'Limite temporário atingido. Tente novamente em instantes.',

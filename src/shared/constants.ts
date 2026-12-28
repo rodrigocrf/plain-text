@@ -4,6 +4,10 @@ export const SUPPORTED_LANGUAGE = 'pt-BR' as const;
 
 export const MAX_TEXT_LENGTH_CHARS = 10_000;
 export const CHUNK_TARGET_CHARS = 1_400;
+export const EDITOR_REVISION_BATCH_CHARS = 5_600;
+export const EDITOR_AI_PREVIEW_MAX_CHARS = 10_000;
+export const MAX_EDITOR_HANDOFF_CHARS = 50_000;
+export const EDITOR_HANDOFF_TTL_MS = 30_000;
 export const MAX_REQUEST_ID_LENGTH = 64;
 
 export const REQUEST_TIMEOUT_MS = 20_000;

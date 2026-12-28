@@ -18,6 +18,7 @@ export const STORAGE_KEYS = {
   geminiResolvedModel: 'plainTextGeminiResolvedModel',
   hasSeenOnboardingTooltip: 'hasSeenOnboardingTooltip',
   rateLimitTimestamps: 'plainTextRateLimitTimestamps',
+  editorAutoSaveEnabled: 'plainTextEditorAutoSaveEnabled',
 } as const;
 
 export interface ProviderConsentRecord {
