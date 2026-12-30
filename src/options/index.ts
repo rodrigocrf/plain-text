@@ -2,10 +2,12 @@ import {
   COLOR_VISION_THEMES,
   CORRECTION_SHORTCUT_SPECS,
   PROTOCOL_VERSION,
+  THEME_MODE_LABELS,
   type ColorVisionProfile,
   type CorrectionShortcutId,
   type CustomShortcutBinding,
   type ProviderId,
+  type ThemeMode,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
 import { formatCustomShortcutLabel } from '@/shared/shortcut';
@@ -14,8 +16,11 @@ import {
   hasActiveConsent,
   isColorVisionProfile,
   isCorrectionShortcutId,
+  isThemeMode,
+  STORAGE_KEYS,
   type ExtensionSettings,
 } from '@/shared/storage-schema';
+import { applyThemeToElement, watchSystemThemeChange } from '@/shared/theme';
 import {
   addDisabledDomain,
   createChromeOptionsStore,
@@ -28,6 +33,7 @@ import {
   withRealtimeAiPreview,
   withRealtimeSpellcheck,
   withRevokedConsent,
+  withThemeMode,
   type OptionsStore,
 } from '@/options/options-store';
 import { CustomShortcutRecorder } from '@/options/shortcut-recorder';
@@ -85,6 +91,7 @@ interface OptionsElements {
   readonly domainInput: HTMLInputElement;
   readonly domainList: HTMLUListElement;
   readonly domainEmpty: HTMLElement;
+  readonly themeButtons: readonly HTMLButtonElement[];
 }
 
 function getEl<T extends HTMLElement>(doc: Document, id: string, ctor: new () => T): T {
@@ -128,7 +135,30 @@ function queryOptionsElements(doc: Document): OptionsElements {
     domainInput: getEl(doc, 'disabled-domain-input', HTMLInputElement),
     domainList: getEl(doc, 'disabled-domains-list', HTMLUListElement),
     domainEmpty: getEl(doc, 'disabled-domains-empty', HTMLElement),
+    themeButtons: Array.from(doc.querySelectorAll('[data-theme-option]')).filter(
+      (node): node is HTMLButtonElement => node instanceof HTMLButtonElement
+    ),
   };
+}
+
+function getChromeStorageOnChanged(): typeof chrome.storage.onChanged | null {
+  const maybeChrome: unknown = Reflect.get(globalThis, 'chrome');
+  if (typeof maybeChrome !== 'object' || maybeChrome === null) {
+    return null;
+  }
+  const maybeStorage: unknown = Reflect.get(maybeChrome, 'storage');
+  if (typeof maybeStorage !== 'object' || maybeStorage === null) {
+    return null;
+  }
+  const maybeChanged: unknown = Reflect.get(maybeStorage, 'onChanged');
+  if (
+    typeof maybeChanged !== 'object' ||
+    maybeChanged === null ||
+    typeof Reflect.get(maybeChanged, 'addListener') !== 'function'
+  ) {
+    return null;
+  }
+  return chrome.storage.onChanged;
 }
 
 function updateConsentBadge(
@@ -182,6 +212,8 @@ class OptionsController {
 
   public async init(): Promise<void> {
     this.bindEvents();
+    this.bindThemeSync();
+    applyThemeToElement(this.doc.documentElement, this.settings.themeMode, this.doc.defaultView);
     try {
       const loaded = await this.store.loadState();
       this.settings = loaded.settings;
@@ -191,6 +223,32 @@ class OptionsController {
     } catch {
       logSafe('error', { event: 'options_load_failed' });
       this.showStatus('Não foi possível carregar as configurações locais.', 'error');
+    }
+  }
+
+  private bindThemeSync(): void {
+    watchSystemThemeChange(this.doc.defaultView, () => {
+      applyThemeToElement(this.doc.documentElement, this.settings.themeMode, this.doc.defaultView);
+    });
+    getChromeStorageOnChanged()?.addListener((changes, areaName) => {
+      if (areaName !== 'local' || !(STORAGE_KEYS.settings in changes)) {
+        return;
+      }
+      void this.store.loadState().then((loaded) => {
+        this.settings = loaded.settings;
+        this.renderThemeControls();
+      });
+    });
+  }
+
+  private bindThemeButtons(): void {
+    for (const btn of this.els.themeButtons) {
+      btn.addEventListener('click', () => {
+        const option = btn.getAttribute('data-theme-option');
+        if (isThemeMode(option)) {
+          void this.handleThemeModeChange(option);
+        }
+      });
     }
   }
 
@@ -205,6 +263,7 @@ class OptionsController {
 
   private bindEvents(): void {
     this.bindEditorButton();
+    this.bindThemeButtons();
     this.els.geminiRadio.addEventListener('change', () => {
       void this.handleProviderChange('gemini');
     });
@@ -224,6 +283,14 @@ class OptionsController {
     this.els.revokeGeminiBtn.addEventListener('click', () => {
       void this.handleConsentChange('gemini', false);
     });
+    this.bindAccessibilityAndShortcutEvents();
+    this.els.domainForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void this.handleAddDomain();
+    });
+  }
+
+  private bindAccessibilityAndShortcutEvents(): void {
     this.els.realtimeSpellcheckToggle.addEventListener('change', () => {
       void this.handleRealtimeToggle(this.els.realtimeSpellcheckToggle.checked);
     });
@@ -243,10 +310,6 @@ class OptionsController {
       }
     });
     this.bindCustomShortcutButtons();
-    this.els.domainForm.addEventListener('submit', (event) => {
-      event.preventDefault();
-      void this.handleAddDomain();
-    });
   }
 
   private bindCustomShortcutButtons(): void {
@@ -286,9 +349,18 @@ class OptionsController {
       this.settings,
       'gemini'
     );
+    this.renderThemeControls();
     this.renderAccessibilityControls();
     this.renderShortcutControls();
     this.renderDisabledDomains();
+  }
+
+  private renderThemeControls(): void {
+    applyThemeToElement(this.doc.documentElement, this.settings.themeMode, this.doc.defaultView);
+    for (const btn of this.els.themeButtons) {
+      const option = btn.getAttribute('data-theme-option');
+      btn.setAttribute('aria-pressed', option === this.settings.themeMode ? 'true' : 'false');
+    }
   }
 
   private renderShortcutControls(): void {
@@ -504,6 +576,11 @@ class OptionsController {
     const next = withColorVisionProfile(this.settings, profile);
     const theme = COLOR_VISION_THEMES[profile];
     await this.persistSettings(next, `Modo de cor atualizado: ${theme.label}.`);
+  }
+
+  private async handleThemeModeChange(mode: ThemeMode): Promise<void> {
+    const next = withThemeMode(this.settings, mode);
+    await this.persistSettings(next, `Aparência atualizada: ${THEME_MODE_LABELS[mode]}.`);
   }
 
   private async handleCorrectionShortcutChange(shortcut: CorrectionShortcutId): Promise<void> {

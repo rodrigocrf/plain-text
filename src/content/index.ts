@@ -13,6 +13,7 @@ import {
 import {
   CORRECTION_HIGHLIGHT_DURATION_MS,
   DEFAULT_CORRECTION_SHORTCUT,
+  DEFAULT_THEME_MODE,
   DOUBLE_CLICK_DEBOUNCE_MS,
   HOVER_CARD_HIDE_DELAY_MS,
   MAX_EDITOR_HANDOFF_CHARS,
@@ -31,6 +32,7 @@ import {
   type ColorVisionProfile,
   type CorrectionShortcutId,
   type CustomShortcutBinding,
+  type ThemeMode,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
 import type { PreviewSkipReason, SpellcheckWordSpan } from '@/shared/messages';
@@ -42,6 +44,7 @@ import {
   matchesMouseCorrectionShortcut,
 } from '@/shared/shortcut';
 import { STORAGE_KEYS } from '@/shared/storage-schema';
+import { applyThemeToElement, watchSystemThemeChange } from '@/shared/theme';
 import {
   detectEligibleField,
   resolveDeepActiveElement,
@@ -552,6 +555,8 @@ class FieldUiController {
   private readonly resizeObserver: ResizeObserver | null;
   private readonly contentMutationObserver: MutationObserver | null;
   private detachUiShield: (() => void) | null = null;
+  private stopWatchingSystemTheme: (() => void) | null = null;
+  private themeMode: ThemeMode = DEFAULT_THEME_MODE;
 
   private activeField: EditableFieldElement | null = null;
   private hasSeenTooltip = false;
@@ -674,6 +679,7 @@ class FieldUiController {
       doc: this.doc,
       shadowMode: options.shadowMode ?? resolveDefaultShadowMode(),
     });
+    applyThemeToElement(shadowHost.container, this.themeMode, this.win);
     const underlineOverlay = new UnderlineOverlay(shadowHost.container, this.doc, this.win);
     underlineOverlay.setColorVisionProfile(this.colorVisionProfile);
     const triggerButton = this.createTriggerButton(shadowHost.container, underlineOverlay);
@@ -849,6 +855,9 @@ class FieldUiController {
     this.detachUiShield = attachUiEventShield(this.win, (event) => {
       this.shadowHost.forwardShieldedMouseEvent(event);
     });
+    this.stopWatchingSystemTheme = watchSystemThemeChange(this.win, () => {
+      applyThemeToElement(this.shadowHost.container, this.themeMode, this.win);
+    });
     this.doc.addEventListener('focusin', this.handleFocusIn, true);
     this.doc.addEventListener('focusout', this.handleFocusOut, true);
     this.doc.addEventListener('input', this.handleUserInput, true);
@@ -914,6 +923,8 @@ class FieldUiController {
           publicConfig.realtimeAiPreviewEnabled,
           publicConfig.colorVisionProfile
         );
+        this.themeMode = publicConfig.themeMode;
+        applyThemeToElement(this.shadowHost.container, this.themeMode, this.win);
       } else {
         this.hasSeenTooltip = await this.onboardingStorage.hasSeenTooltip();
       }
@@ -2653,6 +2664,8 @@ class FieldUiController {
     getChromeStorageOnChanged()?.removeListener(this.handleStorageChanged);
     this.detachUiShield?.();
     this.detachUiShield = null;
+    this.stopWatchingSystemTheme?.();
+    this.stopWatchingSystemTheme = null;
     this.shadowHost.destroy();
   }
 }

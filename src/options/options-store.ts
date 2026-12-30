@@ -6,6 +6,7 @@ import {
   type CorrectionShortcutId,
   type CustomShortcutBinding,
   type ProviderId,
+  type ThemeMode,
 } from '@/shared/constants';
 import type { TestProviderConnectionRequest } from '@/shared/messages';
 import {
@@ -67,6 +68,13 @@ export function withColorVisionProfile(
   profile: ColorVisionProfile
 ): ExtensionSettings {
   return { ...settings, colorVisionProfile: profile };
+}
+
+export function withThemeMode(
+  settings: ExtensionSettings,
+  themeMode: ThemeMode
+): ExtensionSettings {
+  return { ...settings, themeMode };
 }
 
 export function withCorrectionShortcut(

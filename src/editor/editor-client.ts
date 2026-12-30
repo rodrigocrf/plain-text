@@ -13,6 +13,7 @@ import {
   PROTOCOL_VERSION,
   SUPPORTED_LANGUAGE,
   type ProviderId,
+  type ThemeMode,
 } from '@/shared/constants';
 import type {
   ExtensionPageRuntimeRequest,
@@ -27,6 +28,9 @@ import {
   isCorrectionShortcutId,
   isPlainRecord,
   isProviderId,
+  isThemeMode,
+  parseExtensionSettings,
+  STORAGE_KEYS,
   type PublicConfig,
 } from '@/shared/storage-schema';
 
@@ -52,6 +56,7 @@ export interface EditorClient {
   warmup(): Promise<boolean>;
   openOptions(): Promise<boolean>;
   consumeDraft(token: string): Promise<string | null>;
+  saveThemeMode?(mode: ThemeMode): Promise<void>;
 }
 
 const KNOWN_ERROR_CODES = new Set<string>([
@@ -137,6 +142,29 @@ function parseSpellcheckSpans(raw: unknown): readonly SpellcheckWordSpan[] {
   return spans;
 }
 
+function parseEditorUiPreferences(cfg: Record<string, unknown>) {
+  return {
+    realtimeSpellcheckEnabled:
+      typeof cfg['realtimeSpellcheckEnabled'] === 'boolean'
+        ? cfg['realtimeSpellcheckEnabled']
+        : DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled,
+    realtimeAiPreviewEnabled:
+      typeof cfg['realtimeAiPreviewEnabled'] === 'boolean'
+        ? cfg['realtimeAiPreviewEnabled']
+        : DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled,
+    colorVisionProfile: isColorVisionProfile(cfg['colorVisionProfile'])
+      ? cfg['colorVisionProfile']
+      : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile,
+    correctionShortcut: isCorrectionShortcutId(cfg['correctionShortcut'])
+      ? cfg['correctionShortcut']
+      : DEFAULT_EXTENSION_SETTINGS.correctionShortcut,
+    customCorrectionShortcut: parseCustomShortcutBinding(cfg['customCorrectionShortcut']),
+    themeMode: isThemeMode(cfg['themeMode'])
+      ? cfg['themeMode']
+      : DEFAULT_EXTENSION_SETTINGS.themeMode,
+  };
+}
+
 function parsePublicConfigResponse(raw: unknown): PublicConfig | null {
   if (!isPlainRecord(raw) || raw['ok'] !== true || !isPlainRecord(raw['config'])) {
     return null;
@@ -153,21 +181,7 @@ function parsePublicConfigResponse(raw: unknown): PublicConfig | null {
     hasConsentForActiveProvider: cfg['hasConsentForActiveProvider'],
     isDomainDisabled: false,
     hasSeenOnboardingTooltip: true,
-    realtimeSpellcheckEnabled:
-      typeof cfg['realtimeSpellcheckEnabled'] === 'boolean'
-        ? cfg['realtimeSpellcheckEnabled']
-        : DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled,
-    realtimeAiPreviewEnabled:
-      typeof cfg['realtimeAiPreviewEnabled'] === 'boolean'
-        ? cfg['realtimeAiPreviewEnabled']
-        : DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled,
-    colorVisionProfile: isColorVisionProfile(cfg['colorVisionProfile'])
-      ? cfg['colorVisionProfile']
-      : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile,
-    correctionShortcut: isCorrectionShortcutId(cfg['correctionShortcut'])
-      ? cfg['correctionShortcut']
-      : DEFAULT_EXTENSION_SETTINGS.correctionShortcut,
-    customCorrectionShortcut: parseCustomShortcutBinding(cfg['customCorrectionShortcut']),
+    ...parseEditorUiPreferences(cfg),
   };
 }
 
@@ -321,6 +335,17 @@ async function requestChromeConsumeDraft(token: string): Promise<string | null> 
   }
 }
 
+async function saveChromeThemeMode(mode: ThemeMode): Promise<void> {
+  try {
+    const stored = await chrome.storage.local.get(STORAGE_KEYS.settings);
+    const current = parseExtensionSettings(stored[STORAGE_KEYS.settings]);
+    const next = parseExtensionSettings({ ...current, themeMode: mode });
+    await chrome.storage.local.set({ [STORAGE_KEYS.settings]: next });
+  } catch {
+    // Falha não crítica de persistência do tema
+  }
+}
+
 export function createChromeEditorClient(): EditorClient {
   return {
     getPublicConfig: requestChromePublicConfig,
@@ -330,5 +355,6 @@ export function createChromeEditorClient(): EditorClient {
     warmup: () => sendSimpleExtensionAck('WARMUP'),
     openOptions: () => sendSimpleExtensionAck('OPEN_OPTIONS'),
     consumeDraft: requestChromeConsumeDraft,
+    saveThemeMode: saveChromeThemeMode,
   };
 }

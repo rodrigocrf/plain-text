@@ -262,6 +262,7 @@ async function handleGetPublicConfig(
       colorVisionProfile: settings.colorVisionProfile,
       correctionShortcut: settings.correctionShortcut,
       customCorrectionShortcut: settings.customCorrectionShortcut,
+      themeMode: settings.themeMode,
     },
   };
 }

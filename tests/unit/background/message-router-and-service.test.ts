@@ -169,6 +169,7 @@ describe('messages, message-router e revision-service', () => {
         colorVisionProfile: 'default',
         correctionShortcut: 'Tab',
         customCorrectionShortcut: null,
+        themeMode: 'system',
       },
     });
   });

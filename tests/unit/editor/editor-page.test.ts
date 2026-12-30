@@ -34,6 +34,7 @@ function createPublicConfig(overrides: Partial<PublicConfig> = {}): PublicConfig
     colorVisionProfile: 'default',
     correctionShortcut: 'Tab',
     customCorrectionShortcut: null,
+    themeMode: 'system',
     ...overrides,
   };
 }
@@ -874,6 +875,36 @@ describe('editor de texto autônomo', () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 120));
       expect(banner.hidden).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('alterna entre modo claro e modo escuro pelo botão da barra superior e persiste o tema', async () => {
+    const saveThemeSpy = vi.fn(() => Promise.resolve());
+    const client = createMockClient({
+      getPublicConfig: () => Promise.resolve(createPublicConfig({ themeMode: 'light' })),
+      saveThemeMode: saveThemeSpy,
+    });
+
+    const cleanup = await initializeEditorPage({
+      doc: document,
+      win: window,
+      client,
+      initialAutoSaveEnabled: false,
+      spellcheckDebounceMs: 5_000,
+    });
+
+    try {
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+      const toggleBtn = document.getElementById('theme-toggle-btn') as HTMLButtonElement;
+      toggleBtn.click();
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+      expect(saveThemeSpy).toHaveBeenCalledWith('dark');
+
+      toggleBtn.click();
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+      expect(saveThemeSpy).toHaveBeenCalledWith('light');
     } finally {
       cleanup();
     }

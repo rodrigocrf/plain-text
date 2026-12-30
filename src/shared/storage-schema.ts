@@ -2,13 +2,16 @@ import {
   COLOR_VISION_PROFILES,
   CORRECTION_SHORTCUT_IDS,
   DEFAULT_CORRECTION_SHORTCUT,
+  DEFAULT_THEME_MODE,
   LGPD_CONSENT_VERSION,
   SUPPORTED_LANGUAGE,
+  THEME_MODES,
   type ColorVisionProfile,
   type CorrectionShortcutId,
   type CustomShortcutBinding,
   type ProviderId,
   type SupportedLanguage,
+  type ThemeMode,
 } from '@/shared/constants';
 import { parseCustomShortcutBinding } from '@/shared/shortcut';
 
@@ -37,6 +40,7 @@ export interface ExtensionSettings {
   readonly colorVisionProfile: ColorVisionProfile;
   readonly correctionShortcut: CorrectionShortcutId;
   readonly customCorrectionShortcut: CustomShortcutBinding | null;
+  readonly themeMode: ThemeMode;
 }
 
 export interface PublicConfig {
@@ -49,11 +53,13 @@ export interface PublicConfig {
   readonly colorVisionProfile: ColorVisionProfile;
   readonly correctionShortcut: CorrectionShortcutId;
   readonly customCorrectionShortcut: CustomShortcutBinding | null;
+  readonly themeMode: ThemeMode;
 }
 
 const VALID_PROVIDER_IDS = new Set<string>(['gemini', 'chrome-builtin']);
 const VALID_COLOR_VISION_PROFILES = new Set<string>(COLOR_VISION_PROFILES);
 const VALID_CORRECTION_SHORTCUTS = new Set<string>(CORRECTION_SHORTCUT_IDS);
+const VALID_THEME_MODES = new Set<string>(THEME_MODES);
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const MAX_DISABLED_DOMAINS = 200;
 const MAX_API_KEY_LENGTH = 256;
@@ -68,6 +74,7 @@ export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
   colorVisionProfile: 'default',
   correctionShortcut: DEFAULT_CORRECTION_SHORTCUT,
   customCorrectionShortcut: null,
+  themeMode: DEFAULT_THEME_MODE,
 };
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -84,6 +91,10 @@ export function isColorVisionProfile(value: unknown): value is ColorVisionProfil
 
 export function isCorrectionShortcutId(value: unknown): value is CorrectionShortcutId {
   return typeof value === 'string' && VALID_CORRECTION_SHORTCUTS.has(value);
+}
+
+export function isThemeMode(value: unknown): value is ThemeMode {
+  return typeof value === 'string' && VALID_THEME_MODES.has(value);
 }
 
 export function normalizeHostname(raw: string): string | null {
@@ -182,6 +193,9 @@ export function parseExtensionSettings(raw: unknown): ExtensionSettings {
     ? raw['correctionShortcut']
     : DEFAULT_EXTENSION_SETTINGS.correctionShortcut;
   const customCorrectionShortcut = parseCustomShortcutBinding(raw['customCorrectionShortcut']);
+  const themeMode = isThemeMode(raw['themeMode'])
+    ? raw['themeMode']
+    : DEFAULT_EXTENSION_SETTINGS.themeMode;
 
   return {
     activeProvider,
@@ -193,6 +207,7 @@ export function parseExtensionSettings(raw: unknown): ExtensionSettings {
     colorVisionProfile,
     correctionShortcut,
     customCorrectionShortcut,
+    themeMode,
   };
 }
 

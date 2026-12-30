@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION } from '@/shared/constants';
+import { DEFAULT_THEME_MODE, PROTOCOL_VERSION, type ThemeMode } from '@/shared/constants';
 import { formatShortcutHint } from '@/shared/shortcut';
 import {
   hasActiveConsent,
@@ -7,6 +7,12 @@ import {
   STORAGE_KEYS,
   type ExtensionSettings,
 } from '@/shared/storage-schema';
+import {
+  applyThemeToElement,
+  getNextToggledThemeMode,
+  resolveEffectiveTheme,
+  type ResolvedTheme,
+} from '@/shared/theme';
 
 export interface PopupStatusData {
   readonly settings: ExtensionSettings;
@@ -18,6 +24,7 @@ export interface PopupActionsAdapter {
   openEditor(): Promise<void>;
   openOptions(): Promise<void>;
   closePopup(): void;
+  saveThemeMode?(mode: ThemeMode): Promise<void>;
 }
 
 export interface PopupInitOptions {
@@ -31,6 +38,7 @@ interface PopupElements {
   readonly statusDetail: HTMLElement;
   readonly openEditorBtn: HTMLButtonElement;
   readonly openOptionsBtn: HTMLButtonElement;
+  readonly themeToggleBtn: HTMLButtonElement | null;
 }
 
 function getEl<T extends HTMLElement>(doc: Document, id: string, ctor: new () => T): T {
@@ -42,12 +50,14 @@ function getEl<T extends HTMLElement>(doc: Document, id: string, ctor: new () =>
 }
 
 function queryPopupElements(doc: Document): PopupElements {
+  const maybeThemeBtn = doc.getElementById('theme-toggle-btn');
   return {
     statusCard: getEl(doc, 'popup-status-card', HTMLElement),
     statusTitle: getEl(doc, 'popup-status-title', HTMLElement),
     statusDetail: getEl(doc, 'popup-status-detail', HTMLElement),
     openEditorBtn: getEl(doc, 'open-editor-btn', HTMLButtonElement),
     openOptionsBtn: getEl(doc, 'open-options-btn', HTMLButtonElement),
+    themeToggleBtn: maybeThemeBtn instanceof HTMLButtonElement ? maybeThemeBtn : null,
   };
 }
 
@@ -80,7 +90,23 @@ function createChromePopupAdapter(win: Window): PopupActionsAdapter {
     closePopup(): void {
       win.close();
     },
+    async saveThemeMode(mode: ThemeMode): Promise<void> {
+      const stored = await chrome.storage.local.get(STORAGE_KEYS.settings);
+      const current = parseExtensionSettings(stored[STORAGE_KEYS.settings]);
+      const next = parseExtensionSettings({ ...current, themeMode: mode });
+      await chrome.storage.local.set({ [STORAGE_KEYS.settings]: next });
+    },
   };
+}
+
+function syncThemeToggleButton(btn: HTMLButtonElement | null, resolved: ResolvedTheme): void {
+  if (!btn) {
+    return;
+  }
+  const nextLabel = resolved === 'dark' ? 'Alternar para modo claro' : 'Alternar para modo escuro';
+  btn.setAttribute('aria-label', nextLabel);
+  btn.title = nextLabel;
+  btn.setAttribute('aria-pressed', resolved === 'dark' ? 'true' : 'false');
 }
 
 function renderPopupStatus(els: PopupElements, data: PopupStatusData): void {
@@ -94,7 +120,7 @@ function renderPopupStatus(els: PopupElements, data: PopupStatusData): void {
   if (data.hasGeminiKey && hasConsent) {
     els.statusCard.setAttribute('data-status', 'ready');
     els.statusTitle.textContent = 'Revisão por IA pronta (Gemini)';
-    els.statusDetail.textContent = `${shortcutInfo} • Ortografia offline ativa`;
+    els.statusDetail.textContent = `${shortcutInfo}, ortografia offline ativa`;
     return;
   }
 
@@ -120,6 +146,22 @@ export async function initializePopupPage(options: PopupInitOptions = {}): Promi
   const win = doc.defaultView ?? window;
   const adapter = options.adapter ?? createChromePopupAdapter(win);
   const els = queryPopupElements(doc);
+  let activeThemeMode: ThemeMode = DEFAULT_THEME_MODE;
+
+  const applyTheme = (mode: ThemeMode): void => {
+    activeThemeMode = mode;
+    const resolved = applyThemeToElement(doc.documentElement, mode, win);
+    syncThemeToggleButton(els.themeToggleBtn, resolved);
+  };
+
+  applyTheme(activeThemeMode);
+
+  els.themeToggleBtn?.addEventListener('click', () => {
+    const currentResolved = resolveEffectiveTheme(activeThemeMode, win);
+    const nextMode = getNextToggledThemeMode(currentResolved);
+    applyTheme(nextMode);
+    void adapter.saveThemeMode?.(nextMode);
+  });
 
   els.openEditorBtn.addEventListener('click', () => {
     void adapter.openEditor().then(() => {
@@ -135,6 +177,7 @@ export async function initializePopupPage(options: PopupInitOptions = {}): Promi
 
   try {
     const status = await adapter.loadStatus();
+    applyTheme(status.settings.themeMode);
     renderPopupStatus(els, status);
   } catch {
     els.statusCard.setAttribute('data-status', 'pending');

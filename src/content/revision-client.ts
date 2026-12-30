@@ -27,6 +27,7 @@ import {
   isCorrectionShortcutId,
   isPlainRecord,
   isProviderId,
+  isThemeMode,
   type PublicConfig,
 } from '@/shared/storage-schema';
 
@@ -186,6 +187,29 @@ function readBooleanOrDefault(value: unknown, fallback: boolean): boolean {
   return typeof value === 'boolean' ? value : fallback;
 }
 
+function parseUiPreferences(cfg: Record<string, unknown>) {
+  return {
+    realtimeSpellcheckEnabled: readBooleanOrDefault(
+      cfg['realtimeSpellcheckEnabled'],
+      DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled
+    ),
+    realtimeAiPreviewEnabled: readBooleanOrDefault(
+      cfg['realtimeAiPreviewEnabled'],
+      DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled
+    ),
+    colorVisionProfile: isColorVisionProfile(cfg['colorVisionProfile'])
+      ? cfg['colorVisionProfile']
+      : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile,
+    correctionShortcut: isCorrectionShortcutId(cfg['correctionShortcut'])
+      ? cfg['correctionShortcut']
+      : DEFAULT_EXTENSION_SETTINGS.correctionShortcut,
+    customCorrectionShortcut: parseCustomShortcutBinding(cfg['customCorrectionShortcut']),
+    themeMode: isThemeMode(cfg['themeMode'])
+      ? cfg['themeMode']
+      : DEFAULT_EXTENSION_SETTINGS.themeMode,
+  };
+}
+
 function parsePublicConfig(raw: unknown): PublicConfig | null {
   if (!isPlainRecord(raw) || raw['ok'] !== true || !isPlainRecord(raw['config'])) {
     return null;
@@ -199,30 +223,13 @@ function parsePublicConfig(raw: unknown): PublicConfig | null {
   ) {
     return null;
   }
-  const colorVisionProfile = isColorVisionProfile(cfg['colorVisionProfile'])
-    ? cfg['colorVisionProfile']
-    : DEFAULT_EXTENSION_SETTINGS.colorVisionProfile;
-  const correctionShortcut = isCorrectionShortcutId(cfg['correctionShortcut'])
-    ? cfg['correctionShortcut']
-    : DEFAULT_EXTENSION_SETTINGS.correctionShortcut;
-  const customCorrectionShortcut = parseCustomShortcutBinding(cfg['customCorrectionShortcut']);
 
   return {
     activeProvider: cfg['activeProvider'],
     hasConsentForActiveProvider: cfg['hasConsentForActiveProvider'],
     isDomainDisabled: cfg['isDomainDisabled'],
     hasSeenOnboardingTooltip: cfg['hasSeenOnboardingTooltip'],
-    realtimeSpellcheckEnabled: readBooleanOrDefault(
-      cfg['realtimeSpellcheckEnabled'],
-      DEFAULT_EXTENSION_SETTINGS.realtimeSpellcheckEnabled
-    ),
-    realtimeAiPreviewEnabled: readBooleanOrDefault(
-      cfg['realtimeAiPreviewEnabled'],
-      DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled
-    ),
-    colorVisionProfile,
-    correctionShortcut,
-    customCorrectionShortcut,
+    ...parseUiPreferences(cfg),
   };
 }
 

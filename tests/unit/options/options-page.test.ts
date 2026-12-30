@@ -14,6 +14,7 @@ import {
   withRealtimeAiPreview,
   withRealtimeSpellcheck,
   withRevokedConsent,
+  withThemeMode,
 } from '@/options/options-store';
 import {
   COLOR_VISION_THEMES,
@@ -81,6 +82,36 @@ describe('options-store e página de opções', () => {
 
     const altEnter = withCorrectionShortcut(deuteranopia, 'Alt+Enter');
     expect(altEnter.correctionShortcut).toBe('Alt+Enter');
+
+    const darkTheme = withThemeMode(altEnter, 'dark');
+    expect(darkTheme.themeMode).toBe('dark');
+  });
+
+  it('alterna tema entre modo claro, modo escuro e automático aplicando data-theme imediatamente', async () => {
+    const store = createInMemoryOptionsStore(DEFAULT_EXTENSION_SETTINGS, false);
+    await initializeOptionsPage({ doc: document, store });
+
+    const lightBtn = getRequiredEl('theme-mode-light', HTMLButtonElement);
+    const darkBtn = getRequiredEl('theme-mode-dark', HTMLButtonElement);
+    const systemBtn = getRequiredEl('theme-mode-system', HTMLButtonElement);
+
+    expect(systemBtn.getAttribute('aria-pressed')).toBe('true');
+
+    darkBtn.click();
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.themeMode).toBe('dark');
+    });
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(darkBtn.getAttribute('aria-pressed')).toBe('true');
+
+    lightBtn.click();
+    await vi.waitFor(async () => {
+      const state = await store.loadState();
+      expect(state.settings.themeMode).toBe('light');
+    });
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(lightBtn.getAttribute('aria-pressed')).toBe('true');
   });
 
   it('salva chave, exibe feedback visual inline de carregando/sucesso/erro no teste de conexão e remove chave', async () => {

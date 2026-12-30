@@ -23,6 +23,7 @@ export interface EditorElements {
   readonly copyPlainBtn: HTMLButtonElement;
   readonly printDocBtn: HTMLButtonElement;
   readonly toggleReviewPanelBtn: HTMLButtonElement;
+  readonly themeToggleBtn: HTMLButtonElement | null;
   readonly openOptionsBtn: HTMLButtonElement;
   readonly undoBtn: HTMLButtonElement;
   readonly redoBtn: HTMLButtonElement;
@@ -94,6 +95,10 @@ function queryHeaderAndLibraryElements(doc: Document) {
     copyPlainBtn: getEl(doc, 'copy-plain-btn', HTMLButtonElement),
     printDocBtn: getEl(doc, 'print-doc-btn', HTMLButtonElement),
     toggleReviewPanelBtn: getEl(doc, 'toggle-review-panel-btn', HTMLButtonElement),
+    themeToggleBtn: (() => {
+      const el = doc.getElementById('theme-toggle-btn');
+      return el instanceof HTMLButtonElement ? el : null;
+    })(),
     openOptionsBtn: getEl(doc, 'open-options-btn', HTMLButtonElement),
   };
 }

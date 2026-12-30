@@ -46,6 +46,18 @@ export const LGPD_CONSENT_VERSION = '2026-12-14-v2';
 export type ProviderId = 'gemini' | 'chrome-builtin';
 export type SupportedLanguage = typeof SUPPORTED_LANGUAGE;
 
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+export const DEFAULT_THEME_MODE: ThemeMode = 'system';
+
+export const THEME_MODES: readonly ThemeMode[] = ['system', 'light', 'dark'];
+
+export const THEME_MODE_LABELS: Readonly<Record<ThemeMode, string>> = {
+  system: 'Automático (sistema)',
+  light: 'Modo claro',
+  dark: 'Modo escuro',
+};
+
 export type CorrectionShortcutId =
   | 'Tab'
   | 'F2'

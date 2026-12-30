@@ -332,7 +332,7 @@ function createSavedDocOpenButton(
   const metaEl = doc.createElement('span');
   metaEl.className = 'doc-item-meta';
   const wordsLabel = record.wordCount === 1 ? '1 palavra' : `${String(record.wordCount)} palavras`;
-  metaEl.textContent = `${wordsLabel} • ${formatSavedTimestamp(record.updatedAt)}`;
+  metaEl.textContent = `${wordsLabel}, ${formatSavedTimestamp(record.updatedAt)}`;
   openBtn.appendChild(metaEl);
 
   openBtn.addEventListener('click', () => {

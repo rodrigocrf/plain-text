@@ -77,4 +77,31 @@ describe('popup da extensão', () => {
     expect(statusCard?.getAttribute('data-status')).toBe('pending');
     expect(document.getElementById('popup-status-title')?.textContent).toContain('pendente');
   });
+
+  it('alterna entre modo claro e modo escuro pelo botão do cabeçalho e persiste a preferência', async () => {
+    const saveThemeSpy = vi.fn(() => Promise.resolve());
+    const adapter: PopupActionsAdapter = {
+      loadStatus: () =>
+        Promise.resolve({
+          settings: { ...DEFAULT_EXTENSION_SETTINGS, themeMode: 'light' },
+          hasGeminiKey: true,
+        }),
+      openEditor: () => Promise.resolve(),
+      openOptions: () => Promise.resolve(),
+      closePopup: () => {},
+      saveThemeMode: saveThemeSpy,
+    };
+
+    await initializePopupPage({ doc: document, adapter });
+
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    const toggleBtn = document.getElementById('theme-toggle-btn');
+    toggleBtn?.click();
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(saveThemeSpy).toHaveBeenCalledWith('dark');
+
+    toggleBtn?.click();
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(saveThemeSpy).toHaveBeenCalledWith('light');
+  });
 });

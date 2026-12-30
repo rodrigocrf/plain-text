@@ -20,6 +20,7 @@ import {
 import {
   CORRECTION_HIGHLIGHT_DURATION_MS,
   DEFAULT_CORRECTION_SHORTCUT,
+  DEFAULT_THEME_MODE,
   EDITOR_AI_PREVIEW_MAX_CHARS,
   MOUSE_SUPPRESSION_WINDOW_MS,
   REALTIME_AI_PREVIEW_DEBOUNCE_MS,
@@ -28,6 +29,7 @@ import {
   type ColorVisionProfile,
   type CorrectionShortcutId,
   type CustomShortcutBinding,
+  type ThemeMode,
 } from '@/shared/constants';
 import { logSafe } from '@/shared/logger';
 import type { SpellcheckWordSpan } from '@/shared/messages';
@@ -39,6 +41,12 @@ import {
   matchesMouseCorrectionShortcut,
 } from '@/shared/shortcut';
 import { DEFAULT_EXTENSION_SETTINGS, STORAGE_KEYS } from '@/shared/storage-schema';
+import {
+  applyThemeToElement,
+  getNextToggledThemeMode,
+  resolveEffectiveTheme,
+  watchSystemThemeChange,
+} from '@/shared/theme';
 import {
   buildSavedDocumentRecord,
   createBrowserDocumentRepository,
@@ -158,9 +166,9 @@ function formatStatsSummary(text: string): string {
   const paraLabel =
     stats.paragraphs === 1 ? '1 parágrafo' : `${String(stats.paragraphs)} parágrafos`;
   if (stats.readingTimeMinutes > 0) {
-    return `${wordsLabel} • ${charsLabel} • ${paraLabel} • ~${String(stats.readingTimeMinutes)} min de leitura`;
+    return `${wordsLabel}, ${charsLabel}, ${paraLabel} (~${String(stats.readingTimeMinutes)} min de leitura)`;
   }
-  return `${wordsLabel} • ${charsLabel} • ${paraLabel}`;
+  return `${wordsLabel}, ${charsLabel}, ${paraLabel}`;
 }
 
 function extractSelectionInsideCanvas(canvas: HTMLElement, win: Window): Range | null {
@@ -271,6 +279,8 @@ class EditorController {
   private realtimeAiPreviewEnabled: boolean = DEFAULT_EXTENSION_SETTINGS.realtimeAiPreviewEnabled;
   private correctionShortcut: CorrectionShortcutId = DEFAULT_CORRECTION_SHORTCUT;
   private customCorrectionShortcut: CustomShortcutBinding | null = null;
+  private themeMode: ThemeMode = DEFAULT_THEME_MODE;
+  private stopWatchingSystemTheme: (() => void) | null = null;
   private hasConsentForActiveProvider = false;
 
   private isRevising = false;
@@ -332,8 +342,12 @@ class EditorController {
   public async init(): Promise<void> {
     ensureInitialParagraph(this.els.canvas, this.doc);
     this.applyPaperTypography();
+    this.applyCurrentTheme();
     applyColorVisionThemeVars(this.els.appShell, this.colorVisionProfile);
     this.bindEvents();
+    this.stopWatchingSystemTheme = watchSystemThemeChange(this.win, () => {
+      this.applyCurrentTheme();
+    });
     this.resizeObserver?.observe(this.els.canvas);
     this.resizeObserver?.observe(this.els.canvasViewport);
 
@@ -368,6 +382,8 @@ class EditorController {
     this.activeRevisionController?.abort();
     this.spellcheckAbortController?.abort();
     this.resizeObserver?.disconnect();
+    this.stopWatchingSystemTheme?.();
+    this.stopWatchingSystemTheme = null;
     this.overlay.destroy();
     getChromeStorageOnChanged()?.removeListener(this.handleStorageChanged);
     this.doc.removeEventListener('selectionchange', this.handleSelectionChange);
@@ -488,9 +504,33 @@ class EditorController {
     this.els.toggleReviewPanelBtn.addEventListener('click', () => {
       this.toggleReviewPanel();
     });
+    this.els.themeToggleBtn?.addEventListener('click', () => {
+      this.handleToggleThemeMode();
+    });
     this.els.openOptionsBtn.addEventListener('click', () => {
       void this.client.openOptions();
     });
+  }
+
+  private applyCurrentTheme(): void {
+    const resolved = applyThemeToElement(this.doc.documentElement, this.themeMode, this.win);
+    const btn = this.els.themeToggleBtn;
+    if (!btn) {
+      return;
+    }
+    const nextLabel =
+      resolved === 'dark' ? 'Alternar para modo claro' : 'Alternar para modo escuro';
+    btn.setAttribute('aria-label', nextLabel);
+    btn.title = nextLabel;
+    btn.setAttribute('aria-pressed', resolved === 'dark' ? 'true' : 'false');
+  }
+
+  private handleToggleThemeMode(): void {
+    const current = resolveEffectiveTheme(this.themeMode, this.win);
+    const next = getNextToggledThemeMode(current);
+    this.themeMode = next;
+    this.applyCurrentTheme();
+    void this.client.saveThemeMode?.(next);
   }
 
   private bindToolbarActions(): void {
@@ -857,7 +897,9 @@ class EditorController {
       this.hasConsentForActiveProvider = cfg.hasConsentForActiveProvider;
       this.correctionShortcut = cfg.correctionShortcut;
       this.customCorrectionShortcut = cfg.customCorrectionShortcut;
+      this.themeMode = cfg.themeMode;
     }
+    this.applyCurrentTheme();
     applyColorVisionThemeVars(this.els.appShell, this.colorVisionProfile);
     this.overlay.setColorVisionProfile(this.colorVisionProfile);
     this.syncShortcutCopy();
